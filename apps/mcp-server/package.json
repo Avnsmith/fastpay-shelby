@@ -1,0 +1,25 @@
+{
+  "name": "@fastpay/mcp-server",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/src/server.js",
+  "types": "dist/src/server.d.ts",
+  "exports": {
+    ".": "./dist/src/server.js",
+    "./entrypoint": "./dist/src/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "lint": "eslint \"src/**/*.ts\" \"tests/**/*.ts\"",
+    "start": "node dist/src/index.js",
+    "test": "npm run test:ci",
+    "test:ci": "tsc && FASTPAY_RUN_LIVE_TESTS=false node --test dist/tests/**/*.test.js",
+    "test:live": "node -e \"if (process.env.FASTPAY_RUN_LIVE_TESTS !== 'true') { console.log('Live integration tests skipped. Skipped because FASTPAY_RUN_LIVE_TESTS is not enabled.'); process.exit(0); } else { process.exit(1); }\" || (tsc && node --test dist/tests/**/*.test.js)"
+  },
+  "dependencies": {
+    "@fastpay/sdk": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.3.3"
+  }
+}

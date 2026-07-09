@@ -1,0 +1,28 @@
+{
+  "name": "fastpay-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "programs/*",
+    "examples/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@fastpay/sdk && npm run build --workspaces --if-present",
+    "lint": "eslint \"**/*.ts\"",
+    "format:check": "prettier --check \"**/*.{ts,js,json,md,c,h}\"",
+    "format": "prettier --write \"**/*.{ts,js,json,md,c,h}\"",
+    "test": "npm run test:ci",
+    "test:ci": "npm run test:ci --workspaces --if-present",
+    "test:live": "npm run test:live --workspaces --if-present",
+    "demo:e2e": "npm run build && npm run demo --workspace=@fastpay/example-paid-research-tool"
+  },
+  "devDependencies": {
+    "@typescript-eslint/eslint-plugin": "^6.21.0",
+    "@typescript-eslint/parser": "^6.21.0",
+    "eslint": "^8.56.0",
+    "prettier": "^3.1.1",
+    "typescript": "^5.3.3"
+  }
+}

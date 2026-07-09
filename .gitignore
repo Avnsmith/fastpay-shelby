@@ -1,0 +1,19 @@
+# Node dependencies
+node_modules/
+
+# Compiled JS build outputs
+dist/
+*.tsbuildinfo
+
+# Compiled RISC-V binaries
+programs/**/build/
+
+# Local configuration & environment
+.env
+.env.local
+
+# Temporary development artifacts
+*.zip
+ThruSkill/
+*.log
+.system_generated/

@@ -1,0 +1,22 @@
+{
+  "name": "@fastpay/example-paid-research-tool",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "lint": "eslint \"src/**/*.ts\"",
+    "start": "tsc && node dist/index.js",
+    "demo": "tsc && node dist/index.js",
+    "test": "echo \"No tests implemented yet\""
+  },
+  "dependencies": {
+    "@fastpay/proxy": "*",
+    "@fastpay/mcp-server": "*",
+    "@fastpay/sdk": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.3.3"
+  }
+}

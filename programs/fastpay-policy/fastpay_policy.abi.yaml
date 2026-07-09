@@ -1,0 +1,55 @@
+abi:
+  package: thru.program.fastpay_policy
+  name: "FastPay Policy Program"
+  abi-version: 1
+  package-version: 1.0.0
+  description: FastPay Policy Program on Thru VM
+  imports: []
+  options:
+    program-metadata:
+      root-types:
+        instruction-root: "FastPayPolicyInstruction"
+        account-root: null
+        errors: null
+        events: null
+
+types:
+  - name: FastPayPolicyInstruction
+    kind:
+      struct:
+        packed: true
+        fields:
+          - name: tag
+            field-type:
+              primitive: u32
+          - name: payload
+            field-type:
+              enum:
+                packed: true
+                tag-ref:
+                  field-ref:
+                    path:
+                      - tag
+                variants:
+                  - name: verify_policy
+                    tag-value: 1
+                    variant-type:
+                      type-ref:
+                        name: VerifyPolicyArgs
+
+  - name: VerifyPolicyArgs
+    kind:
+      struct:
+        packed: true
+        fields:
+          - name: agent_id
+            field-type:
+              array:
+                size:
+                  literal:
+                    u64: 32
+                element-type:
+                  primitive: u8
+          - name: max_spend
+            field-type:
+              primitive: u64

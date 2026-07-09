@@ -1,0 +1,10 @@
+{
+  "name": "@fastpay/program-policy",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "make",
+    "lint": "echo 'Linting fastpay-policy placeholder'",
+    "test": "echo 'No tests implemented yet'"
+  }
+}

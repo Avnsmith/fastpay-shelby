@@ -1,0 +1,7 @@
+node_modules
+dist
+build
+ThruSkill
+ThruSkill.zip
+**/*.c
+**/*.h
