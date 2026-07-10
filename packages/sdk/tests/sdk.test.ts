@@ -1,6 +1,8 @@
 import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import http from 'http';
+import * as fs from 'fs';
+import * as path from 'path';
 import { parseInvoice } from '../src/parser.js';
 import { serializeReceipt } from '../src/serializer.js';
 import { requestWithPay } from '../src/client.js';
@@ -646,6 +648,344 @@ describe('FastPay SDK Tests', () => {
       assert.strictEqual(result.statusCode, 400);
       const body = JSON.parse(result.data);
       assert.notStrictEqual(body.status, 'verified_by_thru_program');
+    });
+  });
+
+  describe('Invoice Settlement Lifecycle - Production-Ready Integration & Replay Scenarios', () => {
+    beforeEach(() => {
+      _resetLifecycleCache();
+      process.env.FASTPAY_POLICY_PROGRAM_ID = 'dummy-program';
+      process.env.FASTPAY_RUN_LIVE_TESTS = 'false';
+    });
+
+    afterEach(() => {
+      _resetLifecycleCache();
+      delete process.env.FASTPAY_POLICY_PROGRAM_ID;
+      delete process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
+      delete process.env.FASTPAY_RUN_LIVE_TESTS;
+    });
+
+    test('v0.2 compatibility mode: verifyPolicy consumes the nonce/hash when no settlement program is configured', async () => {
+      delete process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
+      
+      const nonce = 'v02-nonce-compat';
+      const receiver = 'v02-receiver';
+      const amount = 50;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const kp = generateKeyPair();
+      const agentId = kp.publicKey;
+      const invoiceSnapshot = {
+        error: 'payment_required' as const,
+        status: 402 as const,
+        network: 'thru' as const,
+        receiver,
+        amount: String(amount),
+        asset: 'THRU',
+        nonce,
+        expires_at: Date.now() + 60000,
+        resource: '/res',
+        program: 'prog'
+      };
+      const sig = signReceipt(kp.privateKey, invoiceSnapshot, kp.publicKey, agentId);
+
+      const signatureData = {
+        publicKey: kp.publicKey,
+        signature: sig,
+        agentId,
+        invoiceSnapshot
+      };
+
+      const res1 = await verifyPolicy(
+        'dummy-program',
+        agentId,
+        1000,
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res1.status, 'verified_by_thru_program');
+
+      const state = getInvoiceState(hash, nonce);
+      assert.strictEqual(state.state, 'settled');
+
+      const res2 = await verifyPolicy(
+        'dummy-program',
+        agentId,
+        1000,
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res2.status, 'replay_detected');
+    });
+
+    test('v0.3B settlement mode: verifyPolicy remains completely read-only and validation does not mutate state', async () => {
+      process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'dummy-settlement-program';
+      
+      const nonce = 'v03b-nonce-readonly';
+      const receiver = 'v03b-receiver';
+      const amount = 50;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const kp = generateKeyPair();
+      const agentId = kp.publicKey;
+      const invoiceSnapshot = {
+        error: 'payment_required' as const,
+        status: 402 as const,
+        network: 'thru' as const,
+        receiver,
+        amount: String(amount),
+        asset: 'THRU',
+        nonce,
+        expires_at: Date.now() + 60000,
+        resource: '/res',
+        program: 'prog'
+      };
+      const sig = signReceipt(kp.privateKey, invoiceSnapshot, kp.publicKey, agentId);
+
+      const signatureData = {
+        publicKey: kp.publicKey,
+        signature: sig,
+        agentId,
+        invoiceSnapshot
+      };
+
+      const res1 = await verifyPolicy(
+        'dummy-program',
+        agentId,
+        1000,
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res1.status, 'verified_by_thru_program');
+
+      const state = getInvoiceState(hash, nonce);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('v0.3B settlement mode: verifySettlement is also completely read-only', async () => {
+      process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'dummy-settlement-program';
+      
+      const nonce = 'v03b-nonce-settle-readonly';
+      const receiver = 'v03b-receiver-settle';
+      const amount = 50;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const kp = generateKeyPair();
+      const agentId = kp.publicKey;
+      const invoiceSnapshot = {
+        error: 'payment_required' as const,
+        status: 402 as const,
+        network: 'thru' as const,
+        receiver,
+        amount: String(amount),
+        asset: 'THRU',
+        nonce,
+        expires_at: Date.now() + 60000,
+        resource: '/res',
+        program: 'prog'
+      };
+      const sig = signReceipt(kp.privateKey, invoiceSnapshot, kp.publicKey, agentId);
+
+      const signatureData = {
+        publicKey: kp.publicKey,
+        signature: sig,
+        agentId,
+        invoiceSnapshot
+      };
+
+      const res1 = await verifySettlement(
+        'dummy-settlement-program',
+        nonce,
+        receiver,
+        amount,
+        sig,
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res1.status, 'verified_by_thru_program');
+
+      const state = getInvoiceState(hash, nonce);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('Validation -> Settlement -> Validation replay protection flow', async () => {
+      process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'dummy-settlement-program';
+      
+      const nonce = 'val-settle-val-flow';
+      const receiver = 'receiver-val-settle';
+      const amount = 50;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const kp = generateKeyPair();
+      const agentId = kp.publicKey;
+      const invoiceSnapshot = {
+        error: 'payment_required' as const,
+        status: 402 as const,
+        network: 'thru' as const,
+        receiver,
+        amount: String(amount),
+        asset: 'THRU',
+        nonce,
+        expires_at: Date.now() + 60000,
+        resource: '/res',
+        program: 'prog'
+      };
+      const sig = signReceipt(kp.privateKey, invoiceSnapshot, kp.publicKey, agentId);
+
+      const signatureData = {
+        publicKey: kp.publicKey,
+        signature: sig,
+        agentId,
+        invoiceSnapshot
+      };
+
+      // 1. Multiple validations before settlement
+      const v1 = await verifyPolicy('dummy-program', agentId, 1000, 5000, signatureData) as unknown as Record<string, unknown>;
+      assert.strictEqual(v1.status, 'verified_by_thru_program');
+
+      const v2 = await verifySettlement('dummy-settlement-program', nonce, receiver, amount, sig, 5000, signatureData) as unknown as Record<string, unknown>;
+      assert.strictEqual(v2.status, 'verified_by_thru_program');
+
+      const stateBefore = getInvoiceState(hash, nonce);
+      assert.strictEqual(stateBefore.state, 'available');
+
+      // 2. Settlement succeeds
+      const settleRes = await verifyAndSettlePayment(
+        'dummy-settlement-program',
+        nonce,
+        receiver,
+        amount,
+        sig,
+        'default',
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(settleRes.status, 'settled');
+
+      const stateAfter = getInvoiceState(hash, nonce);
+      assert.strictEqual(stateAfter.state, 'settled');
+
+      // 3. Validation after settlement returns replay_detected
+      const v3 = await verifyPolicy('dummy-program', agentId, 1000, 5000, signatureData) as unknown as Record<string, unknown>;
+      assert.strictEqual(v3.status, 'replay_detected');
+    });
+
+    test('Settlement using the same nonce twice is rejected', async () => {
+      process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'dummy-settlement-program';
+      
+      const nonce = 'double-settle-nonce';
+      const receiver = 'receiver-double';
+      const amount = 50;
+
+      const kp = generateKeyPair();
+      const agentId = kp.publicKey;
+      const invoiceSnapshot = {
+        error: 'payment_required' as const,
+        status: 402 as const,
+        network: 'thru' as const,
+        receiver,
+        amount: String(amount),
+        asset: 'THRU',
+        nonce,
+        expires_at: Date.now() + 60000,
+        resource: '/res',
+        program: 'prog'
+      };
+      const sig = signReceipt(kp.privateKey, invoiceSnapshot, kp.publicKey, agentId);
+
+      const signatureData = {
+        publicKey: kp.publicKey,
+        signature: sig,
+        agentId,
+        invoiceSnapshot
+      };
+
+      const res1 = await verifyAndSettlePayment(
+        'dummy-settlement-program',
+        nonce,
+        receiver,
+        amount,
+        sig,
+        'default',
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+      assert.strictEqual(res1.status, 'settled');
+
+      const res2 = await verifyAndSettlePayment(
+        'dummy-settlement-program',
+        nonce,
+        receiver,
+        amount,
+        sig,
+        'default',
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+      assert.strictEqual(res2.status, 'replay_detected');
+    });
+
+    test('Concurrent settlement attempts: exactly one succeeds and the other is rejected', async () => {
+      process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'dummy-settlement-program';
+      
+      const nonce = 'concurrent-settle-nonce';
+      const receiver = 'receiver-concurrent';
+      const amount = 50;
+
+      const kp = generateKeyPair();
+      const agentId = kp.publicKey;
+      const invoiceSnapshot = {
+        error: 'payment_required' as const,
+        status: 402 as const,
+        network: 'thru' as const,
+        receiver,
+        amount: String(amount),
+        asset: 'THRU',
+        nonce,
+        expires_at: Date.now() + 60000,
+        resource: '/res',
+        program: 'prog'
+      };
+      const sig = signReceipt(kp.privateKey, invoiceSnapshot, kp.publicKey, agentId);
+
+      const signatureData = {
+        publicKey: kp.publicKey,
+        signature: sig,
+        agentId,
+        invoiceSnapshot
+      };
+
+      const [res1, res2] = await Promise.all([
+        verifyAndSettlePayment('dummy-settlement-program', nonce, receiver, amount, sig, 'default', 5000, signatureData),
+        verifyAndSettlePayment('dummy-settlement-program', nonce, receiver, amount, sig, 'default', 5000, signatureData)
+      ]);
+
+      const r1 = res1 as unknown as Record<string, unknown>;
+      const r2 = res2 as unknown as Record<string, unknown>;
+
+      const succeeded = (r1.status === 'settled' ? 1 : 0) + (r2.status === 'settled' ? 1 : 0);
+      const rejected = (r1.status === 'replay_detected' ? 1 : 0) + (r2.status === 'replay_detected' ? 1 : 0);
+
+      assert.strictEqual(succeeded, 1, 'Exactly one concurrent attempt must succeed');
+      assert.strictEqual(rejected, 1, 'Exactly one concurrent attempt must be rejected as replay/settling');
+    });
+
+    test('Verify compatibility with existing settled_nonces.json (legacy boolean format)', async () => {
+      const legacyNonce = 'legacy-nonce-from-file';
+      const legacyCacheContent = {
+        [legacyNonce]: true
+      };
+      
+      const legacyCachePath = path.join(__dirname, '..', 'src', 'settled_nonces.json');
+      fs.writeFileSync(legacyCachePath, JSON.stringify(legacyCacheContent, null, 2), 'utf8');
+
+      const state = getInvoiceState('some-invoice-hash', legacyNonce);
+      assert.strictEqual(state.state, 'settled', 'Legacy boolean true must map to settled state');
     });
   });
 });

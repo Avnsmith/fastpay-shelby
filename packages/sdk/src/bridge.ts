@@ -87,7 +87,7 @@ export interface InvoiceStateRecord {
   updated_at: number;
 }
 
-const LIFECYCLE_CACHE_PATH = path.join(__dirname, 'invoice_lifecycle.json');
+const LIFECYCLE_CACHE_PATH = path.join(__dirname, 'settled_nonces.json');
 
 function getReservationTtlMs(): number {
   if (process.env.FASTPAY_SETTLEMENT_RESERVATION_TTL_MS) {
@@ -97,7 +97,7 @@ function getReservationTtlMs(): number {
   return 30_000;
 }
 
-function readLifecycleCache(): Record<string, InvoiceStateRecord> {
+function readLifecycleCache(): Record<string, boolean | InvoiceStateRecord> {
   try {
     if (fs.existsSync(LIFECYCLE_CACHE_PATH)) {
       return JSON.parse(fs.readFileSync(LIFECYCLE_CACHE_PATH, 'utf8'));
@@ -108,7 +108,7 @@ function readLifecycleCache(): Record<string, InvoiceStateRecord> {
   return {};
 }
 
-function writeLifecycleCache(data: Record<string, InvoiceStateRecord>): void {
+function writeLifecycleCache(data: Record<string, boolean | InvoiceStateRecord>): void {
   try {
     fs.writeFileSync(LIFECYCLE_CACHE_PATH, JSON.stringify(data, null, 2), 'utf8');
   } catch {
@@ -116,16 +116,31 @@ function writeLifecycleCache(data: Record<string, InvoiceStateRecord>): void {
   }
 }
 
-export function getInvoiceState(invoiceHash: string): InvoiceStateRecord {
+export function getInvoiceState(invoiceHash: string, nonce?: string): InvoiceStateRecord {
   const cache = readLifecycleCache();
-  const record = cache[invoiceHash];
-  if (!record) {
+  
+  let rawRecord = cache[invoiceHash];
+  if (rawRecord === undefined && nonce) {
+    rawRecord = cache[nonce];
+  }
+
+  if (rawRecord === undefined) {
     return {
       invoice_hash: invoiceHash,
       state: 'available',
       updated_at: Date.now(),
     };
   }
+
+  if (rawRecord === true) {
+    return {
+      invoice_hash: invoiceHash,
+      state: 'settled',
+      updated_at: Date.now(),
+    };
+  }
+
+  const record = rawRecord as InvoiceStateRecord;
 
   // Check TTL for settling reservations
   if (record.state === 'settling' && record.reservation_expires_at) {
@@ -248,7 +263,7 @@ async function runSignatureGates(
     invoiceSnapshot.receiver,
     invoiceSnapshot.amount,
   );
-  const stateRecord = getInvoiceState(invoiceHash);
+  const stateRecord = getInvoiceState(invoiceHash, invoiceSnapshot.nonce);
   if (stateRecord.state === 'settled') {
     return {
       status: 'replay_detected',
@@ -750,7 +765,7 @@ export async function verifyAndSettlePayment(
   signatureData?: SignatureData,
 ): Promise<SettlementReceipt | VerificationResult> {
   const invoiceHash = createInvoiceHash(nonce, receiver, amount);
-  const stateRecord = getInvoiceState(invoiceHash);
+  const stateRecord = getInvoiceState(invoiceHash, nonce);
 
   // 1. Double settlement and state check
   if (stateRecord.state === 'settled') {
@@ -772,25 +787,7 @@ export async function verifyAndSettlePayment(
     };
   }
 
-  // 2. Policy/Signature checking (non-mutating)
-  const verifyResult = await verifySettlement(
-    programId,
-    nonce,
-    receiver,
-    amount,
-    signature,
-    timeoutMs,
-    signatureData,
-  );
-
-  if (
-    verifyResult.status !== 'verified_by_thru_program' &&
-    verifyResult.status !== 'development_unsigned_receipt_accepted'
-  ) {
-    return verifyResult;
-  }
-
-  // 3. Atomically lock the invoice to 'settling'
+  // Atomically lock the invoice to 'settling' right now
   const newRecord: InvoiceStateRecord = {
     invoice_hash: invoiceHash,
     state: 'settling',
@@ -799,6 +796,41 @@ export async function verifyAndSettlePayment(
     updated_at: Date.now(),
   };
   saveInvoiceState(invoiceHash, newRecord);
+
+  // 2. Policy/Signature checking (non-mutating)
+  let verifyResult: VerificationResult;
+  try {
+    verifyResult = await verifySettlement(
+      programId,
+      nonce,
+      receiver,
+      amount,
+      signature,
+      timeoutMs,
+      signatureData,
+    );
+  } catch (err: unknown) {
+    const availRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'available',
+      updated_at: Date.now(),
+    };
+    saveInvoiceState(invoiceHash, availRecord);
+    throw err;
+  }
+
+  if (
+    verifyResult.status !== 'verified_by_thru_program' &&
+    verifyResult.status !== 'development_unsigned_receipt_accepted'
+  ) {
+    const availRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'available',
+      updated_at: Date.now(),
+    };
+    saveInvoiceState(invoiceHash, availRecord);
+    return verifyResult;
+  }
 
   try {
     // 4. Fetch balance before
