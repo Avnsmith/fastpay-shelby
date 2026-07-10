@@ -128,3 +128,40 @@ Executable demo script (`npm run demo:e2e`) running all verification flows: 402,
 > The Runtime Bridge only invokes deployed Thru programs and maps their execution results.
 
 See [LIMITATIONS.md](./LIMITATIONS.md) for the full limitations statement.
+
+---
+
+## v0.3B Settlement Lifecycle and Replay Protection
+
+FastPay v0.3B separates receipt signature validation from invoice settlement state mutation, keying the lifecycle by `invoice_hash` as the primary identity.
+
+### 1. Invoice State Machine
+The state machine supports four states, stored in `settled_nonces.json`:
+* `available`: The invoice has not been settled and is not currently undergoing settlement.
+* `settling`: The invoice is currently undergoing settlement. A lock is placed with a configurable TTL (`FASTPAY_SETTLEMENT_RESERVATION_TTL_MS`, defaulting to 30 seconds).
+* `settled`: The invoice settlement has been successfully completed.
+* `settlement_unknown`: The settlement process timed out or encountered an ambiguous status.
+
+### 2. Validation Lifecycle (verifyPolicy & verifySettlement)
+* In **v0.3B mode** (when `FASTPAY_SETTLEMENT_PROGRAM_ID` is configured):
+  * `verifyPolicy` and `verifySettlement` perform **read-only** validation of receipt signatures.
+  * They verify Ed25519 cryptography, receipt schemas, and invoice expiration.
+  * They **never** mutate the state cache or reserve nonces.
+  * If the invoice is already in a finalized state (`settling`, `settled`, or `settlement_unknown`), they return `replay_detected` or `settlement_unknown` respectively.
+* In **v0.2 Compatibility mode** (when `FASTPAY_SETTLEMENT_PROGRAM_ID` is absent):
+  * `verifyPolicy` automatically consumes the nonce/hash upon successful validation (transitioning the state to `'settled'`), maintaining backwards compatibility and replay protection for legacy deployments.
+
+### 3. Settlement Lifecycle (verifyAndSettlePayment)
+* `verifyAndSettlePayment` is the **only** entrypoint allowed to transition an invoice's state.
+* The state transitions follow:
+  1. `available` &rarr; `settling`: Synchronously reserved at the very beginning of the call (process-local lock).
+  2. Runs `verifySettlement` check. If it fails, transitions back to `available`.
+  3. Spawns `thru txn execute` to submit the transaction.
+  4. On success: transitions to `settled`.
+  5. On timeout/ambiguity: transitions to `settlement_unknown`.
+  6. On clear pre-submission failure: transitions to `available`.
+
+### 4. Replay Protection
+* Nonce reuse is strictly prohibited. Once settled, any subsequent validation or settlement attempt using the same nonce/invoice will be rejected with `replay_detected`.
+* Process-local lock atomicity is guaranteed within a single Node.js process using synchronous I/O operations. Cross-process lock atomicity is not supported.
+
