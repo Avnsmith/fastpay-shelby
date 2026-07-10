@@ -21,6 +21,11 @@ export {
   createInvoiceHash,
   createSettlementReceipt,
   SettlementReceipt,
+  InvoiceStateRecord,
+  getInvoiceState,
+  saveInvoiceState,
+  _resetLifecycleCache,
+  VerificationSettlementUnknown,
 } from './bridge.js';
 export {
   generateKeyPair,

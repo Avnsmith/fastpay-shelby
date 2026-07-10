@@ -1,4 +1,4 @@
-import { test, describe, before, after, beforeEach } from 'node:test';
+import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import http from 'http';
 import { parseInvoice } from '../src/parser.js';
@@ -13,6 +13,12 @@ import {
   createSettlementReceipt,
   verifyAndSettlePayment,
   SettlementReceipt,
+  verifyPolicy,
+  verifySettlement,
+  getInvoiceState,
+  saveInvoiceState,
+  _resetLifecycleCache,
+  InvoiceStateRecord,
 } from '../src/index.js';
 import { createServer } from '@fastpay/proxy';
 
@@ -152,6 +158,374 @@ describe('FastPay SDK Tests', () => {
   });
 
   // ---------------------------------------------------------------------------
+  // v0.3B SDK Invoice Lifecycle Tests
+  // ---------------------------------------------------------------------------
+
+  describe('v0.3B Invoice Lifecycle', () => {
+    beforeEach(() => {
+      _resetLifecycleCache();
+      process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS = 'true';
+      process.env.FASTPAY_POLICY_PROGRAM_ID = 'dummy-program';
+      process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'dummy-program';
+      process.env.FASTPAY_RUN_LIVE_TESTS = 'false';
+    });
+
+    afterEach(() => {
+      _resetLifecycleCache();
+      delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
+      delete process.env.FASTPAY_POLICY_PROGRAM_ID;
+      delete process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
+      delete process.env.FASTPAY_RUN_LIVE_TESTS;
+      delete process.env.FASTPAY_TEST_SIMULATE_TRANSFER_TIMEOUT;
+      delete process.env.FASTPAY_TEST_SIMULATE_PRE_SUBMIT_FAILURE;
+      delete process.env.FASTPAY_PROVE_NOT_SUBMITTED;
+    });
+
+    test('verifyPolicy(...) does not reserve an invoice', async () => {
+      const nonce = 'nonce-policy-no-reserve';
+      const receiver = 'receiver-policy';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const res = await verifyPolicy(
+        'dummy-program',
+        'agent-policy',
+        1000,
+        5000,
+        undefined
+      );
+      assert.strictEqual(res.status, 'development_unsigned_receipt_accepted');
+
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('verifySettlement(...) does not reserve an invoice', async () => {
+      const nonce = 'nonce-settle-no-reserve';
+      const receiver = 'receiver-settle';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const res = await verifySettlement(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        5000,
+        undefined
+      );
+      assert.strictEqual(res.status, 'development_unsigned_receipt_accepted');
+
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('Validation and settlement can run sequentially for the same signed invoice', async () => {
+      const nonce = 'nonce-sequential';
+      const receiver = 'receiver-seq';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      await verifyPolicy('dummy-program', 'agent-seq', 1000, 5000, undefined);
+      await verifySettlement('dummy-program', nonce, receiver, amount, 'dummy-sig', 5000, undefined);
+      
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      );
+      assert.ok('invoice_hash' in res);
+      assert.strictEqual(res.status, 'settled');
+
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'settled');
+    });
+
+    test('Concurrent settlement attempts check and atomic reservation', async () => {
+      const nonce = 'nonce-concurrent';
+      const receiver = 'receiver-con';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const firstRecord: InvoiceStateRecord = {
+        invoice_hash: hash,
+        state: 'settling',
+        reserved_at: Date.now(),
+        reservation_expires_at: Date.now() + 5000,
+        updated_at: Date.now()
+      };
+      saveInvoiceState(hash, firstRecord);
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res.status, 'replay_detected');
+      assert.ok((res.message as string).includes('settling'));
+    });
+
+    test('Successful settlement lifecycle states', async () => {
+      const nonce = 'nonce-lifecycle-states';
+      const receiver = 'receiver-life';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const res1 = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+      assert.strictEqual(res1.status, 'settled');
+
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'settled');
+
+      const res2 = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+      assert.strictEqual(res2.status, 'replay_detected');
+      assert.ok((res2.message as string).includes('already been settled'));
+    });
+
+    test('Invalid signature does not create lifecycle state', async () => {
+      delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
+      const nonce = 'nonce-invalid-sig';
+      const receiver = 'receiver-invalid';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const signatureData = {
+        publicKey: '0'.repeat(64),
+        signature: '0'.repeat(128),
+        agentId: 'agent-123',
+        invoiceSnapshot: {
+          error: 'payment_required' as const,
+          status: 402 as const,
+          network: 'thru' as const,
+          receiver,
+          amount: String(amount),
+          asset: 'THRU',
+          nonce,
+          expires_at: Date.now() + 60000,
+          resource: '/res',
+          program: 'prog'
+        }
+      };
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        '0'.repeat(128),
+        'default',
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res.status, 'invalid_signature');
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('Expired invoice does not create lifecycle state', async () => {
+      delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
+      const nonce = 'nonce-expired';
+      const receiver = 'receiver-exp';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const signatureData = {
+        publicKey: '0'.repeat(64),
+        signature: '0'.repeat(128),
+        agentId: 'agent-123',
+        invoiceSnapshot: {
+          error: 'payment_required' as const,
+          status: 402 as const,
+          network: 'thru' as const,
+          receiver,
+          amount: String(amount),
+          asset: 'THRU',
+          nonce,
+          expires_at: Date.now() - 60000,
+          resource: '/res',
+          program: 'prog'
+        }
+      };
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        '0'.repeat(128),
+        'default',
+        5000,
+        signatureData
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res.status, 'invoice_expired');
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('Policy rejection does not create lifecycle state', async () => {
+      const nonce = 'nonce-rejected';
+      const receiver = 'receiver-rej';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      delete process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
+
+      const res = await verifyAndSettlePayment(
+        undefined,
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res.status, 'thru_runtime_unavailable');
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('Definite pre-submission failure releases the reservation', async () => {
+      const nonce = 'nonce-pre-fail';
+      const receiver = 'receiver-pre';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      process.env.FASTPAY_TEST_SIMULATE_PRE_SUBMIT_FAILURE = 'true';
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res.status, 'thru_runtime_unavailable');
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('Ambiguous submission timeout and retry prevention', async () => {
+      const nonce = 'nonce-timeout';
+      const receiver = 'receiver-time';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      process.env.FASTPAY_TEST_SIMULATE_TRANSFER_TIMEOUT = 'true';
+
+      const res1 = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res1.status, 'settlement_unknown');
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'settlement_unknown');
+
+      const res2 = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res2.status, 'settlement_unknown');
+    });
+
+    test('Expired reservation is not blindly reopened', async () => {
+      const nonce = 'nonce-expired-reserve';
+      const receiver = 'receiver-exp-res';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const expiredRecord: InvoiceStateRecord = {
+        invoice_hash: hash,
+        state: 'settling',
+        reserved_at: Date.now() - 60000,
+        reservation_expires_at: Date.now() - 30000,
+        updated_at: Date.now() - 30000
+      };
+      saveInvoiceState(hash, expiredRecord);
+
+      const state1 = getInvoiceState(hash);
+      assert.strictEqual(state1.state, 'settlement_unknown');
+
+      process.env.FASTPAY_PROVE_NOT_SUBMITTED = 'true';
+      saveInvoiceState(hash, expiredRecord);
+      const state2 = getInvoiceState(hash);
+      assert.strictEqual(state2.state, 'available');
+    });
+
+    test('Lifecycle is keyed by invoice hash, not nonce', async () => {
+      const nonce = 'common-nonce';
+      
+      const receiver1 = 'receiver-1';
+      const amount1 = 10;
+      const hash1 = createInvoiceHash(nonce, receiver1, amount1);
+
+      const receiver2 = 'receiver-2';
+      const amount2 = 20;
+      const hash2 = createInvoiceHash(nonce, receiver2, amount2);
+
+      assert.notStrictEqual(hash1, hash2);
+
+      const res1 = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver1,
+        amount1,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+      assert.strictEqual(res1.status, 'settled');
+
+      const state2 = getInvoiceState(hash2);
+      assert.strictEqual(state2.state, 'available');
+
+      const res2 = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver2,
+        amount2,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+      assert.strictEqual(res2.status, 'settled');
+    });
+  });
+
+  // ---------------------------------------------------------------------------
   // Integration tests with proxy server
   // ---------------------------------------------------------------------------
 
@@ -174,6 +548,8 @@ describe('FastPay SDK Tests', () => {
     beforeEach(() => {
       _resetNonceStore();
       delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
+      process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
+      process.env.FASTPAY_RUN_LIVE_TESTS = 'false';
     });
 
     test('requestWithPay handles 402, signs receipt with Ed25519, retries, and yields 200 verified_by_thru_program', async () => {

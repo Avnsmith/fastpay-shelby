@@ -52,6 +52,11 @@ export interface VerificationDevUnsigned {
   warning: string;
 }
 
+export interface VerificationSettlementUnknown {
+  status: 'settlement_unknown';
+  message: string;
+}
+
 export type VerificationResult =
   | VerificationSuccess
   | VerificationRevert
@@ -59,7 +64,8 @@ export type VerificationResult =
   | VerificationInvalidSignature
   | VerificationInvoiceExpired
   | VerificationReplayDetected
-  | VerificationDevUnsigned;
+  | VerificationDevUnsigned
+  | VerificationSettlementUnknown;
 
 // ---------------------------------------------------------------------------
 // Signature data passed from Proxy / MCP to the bridge
@@ -72,35 +78,96 @@ export interface SignatureData {
   invoiceSnapshot: InvoiceChallenge;
 }
 
-// ---------------------------------------------------------------------------
-// In-memory nonce replay store
-// ---------------------------------------------------------------------------
+export interface InvoiceStateRecord {
+  invoice_hash: string;
+  state: 'available' | 'settling' | 'settled' | 'settlement_unknown';
+  reserved_at?: number;
+  reservation_expires_at?: number;
+  settlement_tx?: string;
+  updated_at: number;
+}
 
-/** nonce → expires_at (ms). Entries are pruned lazily on each lookup. */
-const usedNonces = new Map<string, number>();
+const LIFECYCLE_CACHE_PATH = path.join(__dirname, 'invoice_lifecycle.json');
 
-const CLOCK_SKEW_BUFFER_MS = 30_000; // 30-second tolerance
+function getReservationTtlMs(): number {
+  if (process.env.FASTPAY_SETTLEMENT_RESERVATION_TTL_MS) {
+    const val = parseInt(process.env.FASTPAY_SETTLEMENT_RESERVATION_TTL_MS, 10);
+    if (!isNaN(val)) return val;
+  }
+  return 30_000;
+}
 
-function pruneExpiredNonces(): void {
-  const now = Date.now();
-  for (const [nonce, expiry] of usedNonces) {
-    if (now > expiry + CLOCK_SKEW_BUFFER_MS) usedNonces.delete(nonce);
+function readLifecycleCache(): Record<string, InvoiceStateRecord> {
+  try {
+    if (fs.existsSync(LIFECYCLE_CACHE_PATH)) {
+      return JSON.parse(fs.readFileSync(LIFECYCLE_CACHE_PATH, 'utf8'));
+    }
+  } catch {
+    // Ignore read errors
+  }
+  return {};
+}
+
+function writeLifecycleCache(data: Record<string, InvoiceStateRecord>): void {
+  try {
+    fs.writeFileSync(LIFECYCLE_CACHE_PATH, JSON.stringify(data, null, 2), 'utf8');
+  } catch {
+    // Ignore write errors
   }
 }
 
-function isNonceUsed(nonce: string): boolean {
-  pruneExpiredNonces();
-  return usedNonces.has(nonce);
+export function getInvoiceState(invoiceHash: string): InvoiceStateRecord {
+  const cache = readLifecycleCache();
+  const record = cache[invoiceHash];
+  if (!record) {
+    return {
+      invoice_hash: invoiceHash,
+      state: 'available',
+      updated_at: Date.now(),
+    };
+  }
+
+  // Check TTL for settling reservations
+  if (record.state === 'settling' && record.reservation_expires_at) {
+    if (Date.now() > record.reservation_expires_at) {
+      const provenNotSubmitted = process.env.FASTPAY_PROVE_NOT_SUBMITTED === 'true';
+      if (provenNotSubmitted) {
+        record.state = 'available';
+        delete record.reserved_at;
+        delete record.reservation_expires_at;
+      } else {
+        record.state = 'settlement_unknown';
+      }
+      record.updated_at = Date.now();
+      cache[invoiceHash] = record;
+      writeLifecycleCache(cache);
+    }
+  }
+
+  return record;
 }
 
-function markNonceUsed(nonce: string, expiresAt: number): void {
-  usedNonces.set(nonce, expiresAt);
+export function saveInvoiceState(invoiceHash: string, record: InvoiceStateRecord): void {
+  const cache = readLifecycleCache();
+  cache[invoiceHash] = record;
+  writeLifecycleCache(cache);
 }
 
-/** Visible for testing only — resets the nonce store between test runs. */
+export function _resetLifecycleCache(): void {
+  try {
+    if (fs.existsSync(LIFECYCLE_CACHE_PATH)) {
+      fs.unlinkSync(LIFECYCLE_CACHE_PATH);
+    }
+  } catch {
+    // Ignore errors
+  }
+}
+
 export function _resetNonceStore(): void {
-  usedNonces.clear();
+  _resetLifecycleCache();
 }
+
+const CLOCK_SKEW_BUFFER_MS = 30_000; // 30-second tolerance
 
 // ---------------------------------------------------------------------------
 // Expiry check
@@ -133,7 +200,7 @@ function isDevBypassEnabled(): boolean {
 
 async function runSignatureGates(
   signatureData: SignatureData | undefined,
-  fallbackNonce: string,
+  _fallbackNonce: string,
 ): Promise<VerificationResult | null> {
   // Gate 1 — dev bypass
   if (isDevBypassEnabled()) {
@@ -175,12 +242,17 @@ async function runSignatureGates(
     };
   }
 
-  // Gate 5 — nonce replay
-  const nonce = invoiceSnapshot.nonce || fallbackNonce;
-  if (isNonceUsed(nonce)) {
+  // Gate 5 — double settlement check using invoice hash
+  const invoiceHash = createInvoiceHash(
+    invoiceSnapshot.nonce,
+    invoiceSnapshot.receiver,
+    invoiceSnapshot.amount,
+  );
+  const stateRecord = getInvoiceState(invoiceHash);
+  if (stateRecord.state === 'settled') {
     return {
       status: 'replay_detected',
-      message: 'Receipt nonce has already been used. This receipt cannot be resubmitted.',
+      message: 'This invoice has already been settled.',
     };
   }
 
@@ -193,8 +265,6 @@ async function runSignatureGates(
     };
   }
 
-  // All gates passed — mark nonce used
-  markNonceUsed(nonce, invoiceSnapshot.expires_at);
   return null; // proceed to CLI
 }
 
@@ -445,6 +515,7 @@ export async function verifyPolicy(
   const cliResult = await executeThruProgram(programId, hex, timeoutMs);
 
   // In dev bypass mode: wrap verified_by_thru_program as dev_unsigned
+  let finalResult = cliResult;
   if (
     isDevBypassEnabled() &&
     !signatureData &&
@@ -453,14 +524,38 @@ export async function verifyPolicy(
     console.error(
       '[FastPay] WARNING: Unsigned receipt accepted via FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS=true',
     );
-    return {
+    finalResult = {
       status: 'development_unsigned_receipt_accepted',
       warning:
         'Unsigned receipt accepted. FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS=true. Not for production use.',
     };
   }
 
-  return cliResult;
+  const hasSettlement =
+    !!process.env.FASTPAY_SETTLEMENT_PROGRAM_ID &&
+    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID !== 'FASTPAY_SETTLEMENT_PROGRAM_PENDING';
+
+  if (
+    !hasSettlement &&
+    signatureData &&
+    (finalResult.status === 'verified_by_thru_program' ||
+      finalResult.status === 'development_unsigned_receipt_accepted')
+  ) {
+    const invoiceHash = createInvoiceHash(
+      signatureData.invoiceSnapshot.nonce,
+      signatureData.invoiceSnapshot.receiver,
+      signatureData.invoiceSnapshot.amount,
+    );
+    saveInvoiceState(invoiceHash, {
+      invoice_hash: invoiceHash,
+      state: 'settled',
+      reserved_at: Date.now(),
+      reservation_expires_at: Date.now() + 30000,
+      updated_at: Date.now(),
+    });
+  }
+
+  return finalResult;
 }
 
 export async function verifySettlement(
@@ -516,33 +611,6 @@ export async function verifySettlement(
   return cliResult;
 }
 
-const NONCE_CACHE_PATH = path.join(__dirname, 'settled_nonces.json');
-
-function isNonceSettled(nonce: string): boolean {
-  try {
-    if (fs.existsSync(NONCE_CACHE_PATH)) {
-      const data = JSON.parse(fs.readFileSync(NONCE_CACHE_PATH, 'utf8'));
-      return !!data[nonce];
-    }
-  } catch {
-    // Ignore read errors
-  }
-  return false;
-}
-
-function markNonceSettled(nonce: string): void {
-  try {
-    let data: Record<string, boolean> = {};
-    if (fs.existsSync(NONCE_CACHE_PATH)) {
-      data = JSON.parse(fs.readFileSync(NONCE_CACHE_PATH, 'utf8'));
-    }
-    data[nonce] = true;
-    fs.writeFileSync(NONCE_CACHE_PATH, JSON.stringify(data, null, 2), 'utf8');
-  } catch {
-    // Ignore write errors
-  }
-}
-
 function getAccountBalance(account: string): Promise<number> {
   return new Promise((resolve) => {
     if (process.env.FASTPAY_RUN_LIVE_TESTS !== 'true') {
@@ -573,9 +641,17 @@ function executeThruTransfer(
   dst: string,
   value: number,
   timeoutMs: number,
-): Promise<{ signature: string; success: boolean; error?: string }> {
+): Promise<{ signature: string; success: boolean; error?: string; isTimeoutOrUncertain?: boolean }> {
   return new Promise((resolve) => {
     if (process.env.FASTPAY_RUN_LIVE_TESTS !== 'true') {
+      if (process.env.FASTPAY_TEST_SIMULATE_TRANSFER_TIMEOUT === 'true') {
+        resolve({ signature: '', success: false, error: 'ETIMEDOUT', isTimeoutOrUncertain: true });
+        return;
+      }
+      if (process.env.FASTPAY_TEST_SIMULATE_PRE_SUBMIT_FAILURE === 'true') {
+        resolve({ signature: '', success: false, error: 'Pre-submit connection failed', isTimeoutOrUncertain: false });
+        return;
+      }
       resolve({ signature: 'ts_MockSignature' + '0'.repeat(80), success: true });
       return;
     }
@@ -585,7 +661,17 @@ function executeThruTransfer(
       { timeout: timeoutMs },
       (error, stdout, stderr) => {
         if (error) {
-          resolve({ signature: '', success: false, error: stderr || error.message });
+          const isTimeout =
+            error.code === 'ETIMEDOUT' ||
+            error.killed ||
+            error.message.includes('ETIMEDOUT') ||
+            error.message.includes('timed out');
+          resolve({
+            signature: '',
+            success: false,
+            error: stderr || error.message,
+            isTimeoutOrUncertain: isTimeout,
+          });
           return;
         }
         try {
@@ -597,10 +683,16 @@ function executeThruTransfer(
               signature: '',
               success: false,
               error: data.error?.message || 'Transfer failed.',
+              isTimeoutOrUncertain: false,
             });
           }
-        } catch (err) {
-          resolve({ signature: '', success: false, error: 'Failed to parse transfer JSON.' });
+        } catch {
+          resolve({
+            signature: '',
+            success: false,
+            error: 'Malformed CLI JSON output.',
+            isTimeoutOrUncertain: false,
+          });
         }
       },
     );
@@ -620,8 +712,8 @@ export interface SettlementReceipt {
   payer_balance_after: number;
 }
 
-export function createInvoiceHash(nonce: string, receiver: string, amount: number): string {
-  return crypto.createHash('sha256').update(nonce + receiver + amount).digest('hex');
+export function createInvoiceHash(nonce: string, receiver: string, amount: string | number): string {
+  return crypto.createHash('sha256').update(nonce + receiver + String(amount)).digest('hex');
 }
 
 export function createSettlementReceipt(
@@ -657,15 +749,30 @@ export async function verifyAndSettlePayment(
   timeoutMs: number = 5000,
   signatureData?: SignatureData,
 ): Promise<SettlementReceipt | VerificationResult> {
-  // 1. Double settlement check
-  if (isNonceSettled(nonce)) {
+  const invoiceHash = createInvoiceHash(nonce, receiver, amount);
+  const stateRecord = getInvoiceState(invoiceHash);
+
+  // 1. Double settlement and state check
+  if (stateRecord.state === 'settled') {
     return {
       status: 'replay_detected',
-      message: 'This nonce has already been settled.',
+      message: 'This invoice has already been settled.',
+    };
+  }
+  if (stateRecord.state === 'settling') {
+    return {
+      status: 'replay_detected',
+      message: 'This invoice is currently settling.',
+    };
+  }
+  if (stateRecord.state === 'settlement_unknown') {
+    return {
+      status: 'settlement_unknown',
+      message: 'This invoice settlement status is unknown.',
     };
   }
 
-  // 2. Policy checking (reusing verifySettlement)
+  // 2. Policy/Signature checking (non-mutating)
   const verifyResult = await verifySettlement(
     programId,
     nonce,
@@ -683,34 +790,79 @@ export async function verifyAndSettlePayment(
     return verifyResult;
   }
 
-  // 3. Balance before
-  const payerBefore = await getAccountBalance(payer);
+  // 3. Atomically lock the invoice to 'settling'
+  const newRecord: InvoiceStateRecord = {
+    invoice_hash: invoiceHash,
+    state: 'settling',
+    reserved_at: Date.now(),
+    reservation_expires_at: Date.now() + getReservationTtlMs(),
+    updated_at: Date.now(),
+  };
+  saveInvoiceState(invoiceHash, newRecord);
 
-  // 4. Submit transfer transaction
-  const transferRes = await executeThruTransfer(payer, receiver, amount, timeoutMs);
-  if (!transferRes.success) {
-    return {
-      status: 'thru_runtime_unavailable',
-      message: `On-chain transfer failed: ${transferRes.error}`,
+  try {
+    // 4. Fetch balance before
+    const payerBefore = await getAccountBalance(payer);
+
+    // 5. Submit transfer transaction
+    const transferRes = await executeThruTransfer(payer, receiver, amount, timeoutMs);
+    if (!transferRes.success) {
+      if (transferRes.isTimeoutOrUncertain) {
+        // Transition to settlement_unknown
+        const unknownRecord: InvoiceStateRecord = {
+          invoice_hash: invoiceHash,
+          state: 'settlement_unknown',
+          updated_at: Date.now(),
+        };
+        saveInvoiceState(invoiceHash, unknownRecord);
+        return {
+          status: 'settlement_unknown',
+          message: `Settlement status unknown: ${transferRes.error}`,
+        };
+      } else {
+        // Release reservation back to available
+        const availRecord: InvoiceStateRecord = {
+          invoice_hash: invoiceHash,
+          state: 'available',
+          updated_at: Date.now(),
+        };
+        saveInvoiceState(invoiceHash, availRecord);
+        return {
+          status: 'thru_runtime_unavailable',
+          message: `On-chain transfer failed: ${transferRes.error}`,
+        };
+      }
+    }
+
+    // 6. Fetch balance after
+    const payerAfter = await getAccountBalance(payer);
+
+    // 7. Transition to settled
+    const settledRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'settled',
+      settlement_tx: transferRes.signature,
+      updated_at: Date.now(),
     };
+    saveInvoiceState(invoiceHash, settledRecord);
+
+    return createSettlementReceipt(
+      invoiceHash,
+      transferRes.signature,
+      payer,
+      receiver,
+      amount,
+      payerBefore,
+      payerAfter,
+    );
+  } catch (err: unknown) {
+    // Safety release on any unhandled crash
+    const availRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'available',
+      updated_at: Date.now(),
+    };
+    saveInvoiceState(invoiceHash, availRecord);
+    throw err;
   }
-
-  // 5. Balance after
-  const payerAfter = await getAccountBalance(payer);
-
-  // 6. Record nonce in local persistent cache
-  markNonceSettled(nonce);
-
-  // Calculate invoice hash
-  const invoiceHash = createInvoiceHash(nonce, receiver, amount);
-
-  return createSettlementReceipt(
-    invoiceHash,
-    transferRes.signature,
-    payer,
-    receiver,
-    amount,
-    payerBefore,
-    payerAfter,
-  );
 }
