@@ -17,6 +17,10 @@ export {
   VerificationInvoiceExpired,
   VerificationReplayDetected,
   VerificationDevUnsigned,
+  verifyAndSettlePayment,
+  createInvoiceHash,
+  createSettlementReceipt,
+  SettlementReceipt,
 } from './bridge.js';
 export {
   generateKeyPair,

@@ -620,6 +620,33 @@ export interface SettlementReceipt {
   payer_balance_after: number;
 }
 
+export function createInvoiceHash(nonce: string, receiver: string, amount: number): string {
+  return crypto.createHash('sha256').update(nonce + receiver + amount).digest('hex');
+}
+
+export function createSettlementReceipt(
+  invoiceHash: string,
+  txSig: string,
+  payer: string,
+  receiver: string,
+  amount: number,
+  payerBalanceBefore: number,
+  payerBalanceAfter: number,
+): SettlementReceipt {
+  return {
+    invoice_hash: invoiceHash,
+    settlement_tx: txSig,
+    payer,
+    receiver,
+    amount,
+    asset: 'THRU',
+    status: 'settled',
+    timestamp: Date.now(),
+    payer_balance_before: payerBalanceBefore,
+    payer_balance_after: payerBalanceAfter,
+  };
+}
+
 export async function verifyAndSettlePayment(
   programId: string | undefined,
   nonce: string,
@@ -675,18 +702,15 @@ export async function verifyAndSettlePayment(
   markNonceSettled(nonce);
 
   // Calculate invoice hash
-  const invoiceHash = crypto.createHash('sha256').update(nonce + receiver + amount).digest('hex');
+  const invoiceHash = createInvoiceHash(nonce, receiver, amount);
 
-  return {
-    invoice_hash: invoiceHash,
-    settlement_tx: transferRes.signature,
+  return createSettlementReceipt(
+    invoiceHash,
+    transferRes.signature,
     payer,
     receiver,
     amount,
-    asset: 'THRU',
-    status: 'settled',
-    timestamp: Date.now(),
-    payer_balance_before: payerBefore,
-    payer_balance_after: payerAfter,
-  };
+    payerBefore,
+    payerAfter,
+  );
 }

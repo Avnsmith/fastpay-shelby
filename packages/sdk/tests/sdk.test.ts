@@ -5,7 +5,15 @@ import { parseInvoice } from '../src/parser.js';
 import { serializeReceipt } from '../src/serializer.js';
 import { requestWithPay } from '../src/client.js';
 import { InvoiceChallenge, FastPayReceipt } from '../src/types.js';
-import { generateKeyPair, signReceipt, _resetNonceStore } from '../src/index.js';
+import {
+  generateKeyPair,
+  signReceipt,
+  _resetNonceStore,
+  createInvoiceHash,
+  createSettlementReceipt,
+  verifyAndSettlePayment,
+  SettlementReceipt,
+} from '../src/index.js';
 import { createServer } from '@fastpay/proxy';
 
 const PORT = 4004;
@@ -62,6 +70,85 @@ describe('FastPay SDK Tests', () => {
     const base64 = serializeReceipt(receipt);
     const decoded = JSON.parse(Buffer.from(base64, 'base64').toString('utf-8'));
     assert.deepStrictEqual(decoded, receipt);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Unit tests for settlement
+  // ---------------------------------------------------------------------------
+
+  test('createInvoiceHash is deterministic', () => {
+    const h1 = createInvoiceHash('nonce-1', 'receiver-1', 10);
+    const h2 = createInvoiceHash('nonce-1', 'receiver-1', 10);
+    assert.strictEqual(h1, h2);
+    assert.strictEqual(h1.length, 64);
+  });
+
+  test('createInvoiceHash changes when inputs change', () => {
+    const h1 = createInvoiceHash('nonce-1', 'receiver-1', 10);
+    const h2 = createInvoiceHash('nonce-2', 'receiver-1', 10);
+    const h3 = createInvoiceHash('nonce-1', 'receiver-2', 10);
+    const h4 = createInvoiceHash('nonce-1', 'receiver-1', 20);
+
+    assert.notStrictEqual(h1, h2);
+    assert.notStrictEqual(h1, h3);
+    assert.notStrictEqual(h1, h4);
+  });
+
+  test('createSettlementReceipt creates valid schema', () => {
+    const receipt = createSettlementReceipt(
+      'hash-123',
+      'tx-123',
+      'payer-123',
+      'receiver-123',
+      10,
+      100,
+      90,
+    );
+
+    assert.strictEqual(receipt.invoice_hash, 'hash-123');
+    assert.strictEqual(receipt.settlement_tx, 'tx-123');
+    assert.strictEqual(receipt.payer, 'payer-123');
+    assert.strictEqual(receipt.receiver, 'receiver-123');
+    assert.strictEqual(receipt.amount, 10);
+    assert.strictEqual(receipt.asset, 'THRU');
+    assert.strictEqual(receipt.status, 'settled');
+    assert.strictEqual(receipt.payer_balance_before, 100);
+    assert.strictEqual(receipt.payer_balance_after, 90);
+    assert.ok(receipt.timestamp > 0);
+  });
+
+  test('verifyAndSettlePayment invokes Runtime Bridge correctly in mock mode', async () => {
+    process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS = 'true';
+    process.env.FASTPAY_POLICY_PROGRAM_ID = 'dummy-program';
+    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'dummy-program';
+    const origLive = process.env.FASTPAY_RUN_LIVE_TESTS;
+    process.env.FASTPAY_RUN_LIVE_TESTS = 'false';
+
+    try {
+      const res = (await verifyAndSettlePayment(
+        'dummy-program',
+        'nonce-verify-settle',
+        'receiver-verify-settle',
+        10,
+        'dummy-sig',
+        'payer-verify-settle',
+      )) as SettlementReceipt;
+
+      assert.ok('invoice_hash' in res);
+      assert.strictEqual(res.status, 'settled');
+      assert.strictEqual(res.amount, 10);
+      assert.strictEqual(res.payer, 'payer-verify-settle');
+      assert.strictEqual(res.receiver, 'receiver-verify-settle');
+    } finally {
+      if (origLive !== undefined) {
+        process.env.FASTPAY_RUN_LIVE_TESTS = origLive;
+      } else {
+        delete process.env.FASTPAY_RUN_LIVE_TESTS;
+      }
+      delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
+      delete process.env.FASTPAY_POLICY_PROGRAM_ID;
+      delete process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
+    }
   });
 
   // ---------------------------------------------------------------------------
