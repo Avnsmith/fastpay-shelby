@@ -787,7 +787,10 @@ export async function verifyAndSettlePayment(
     };
   }
 
-  // Atomically lock the invoice to 'settling' right now
+  // Lock the invoice to 'settling' right now.
+  // Note: This operation is atomic only within a single Node.js process / event loop
+  // because the state lookup and write use synchronous blocking FS operations without any yielding.
+  // It does not support cross-process or distributed atomicity.
   const newRecord: InvoiceStateRecord = {
     invoice_hash: invoiceHash,
     state: 'settling',
