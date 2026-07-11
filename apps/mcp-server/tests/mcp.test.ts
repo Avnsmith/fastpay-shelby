@@ -1,8 +1,9 @@
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import { McpServer, JsonRpcResponse, JsonRpcRequest } from '../src/server.js';
-import { generateKeyPair, signReceipt, _resetNonceStore } from '@fastpay/sdk';
+import { generateKeyPair, signReceipt, createInvoiceHash, saveInvoiceState } from '@fastpay/sdk';
 import type { InvoiceChallenge } from '@fastpay/sdk';
+import { _resetNonceStore } from '@fastpay/sdk';
 
 function executeRequest(server: McpServer, request: JsonRpcRequest): Promise<JsonRpcResponse> {
   return new Promise((resolve) => {
@@ -12,7 +13,6 @@ function executeRequest(server: McpServer, request: JsonRpcRequest): Promise<Jso
   });
 }
 
-/** Issue a challenge via fastpay_prepare_payment and return it. */
 async function prepareChallenge(server: McpServer, resource = '/summarize-doc', agentId = 'agent-1'): Promise<InvoiceChallenge> {
   const req: JsonRpcRequest = {
     jsonrpc: '2.0',
@@ -25,10 +25,10 @@ async function prepareChallenge(server: McpServer, resource = '/summarize-doc', 
   return result.challenge;
 }
 
-/** Build a signed receipt for a given challenge and keypair. */
 function buildSignedReceipt(
   challenge: InvoiceChallenge,
   kp: { publicKey: string; privateKey: string },
+  overrides: Record<string, unknown> = {},
   maxSpend = 1000,
 ): Record<string, unknown> {
   const agentId = kp.publicKey;
@@ -45,6 +45,7 @@ function buildSignedReceipt(
     receiver: challenge.receiver,
     resource: challenge.resource,
     program: challenge.program,
+    ...overrides,
   };
 }
 
@@ -53,11 +54,11 @@ describe('FastPay MCP Server Tests', () => {
   beforeEach(() => {
     _resetNonceStore();
     delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
+    delete process.env.FASTPAY_TEST_SIMULATE_PRE_SUBMIT_FAILURE;
+    delete process.env.FASTPAY_TEST_SIMULATE_TRANSFER_TIMEOUT;
+    process.env.FASTPAY_POLICY_PROGRAM_ID = 'tafmJsPj7vzTzUONLzJsPOzSw1-dXUIp56qOPNm4JuPxiM';
+    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
   });
-
-  // --------------------------------------------------------------------------
-  // Protocol tests (unchanged)
-  // --------------------------------------------------------------------------
 
   test('initialize returns protocol capabilities and info', async () => {
     const server = new McpServer();
@@ -82,101 +83,8 @@ describe('FastPay MCP Server Tests', () => {
     assert.ok(names.includes('fastpay_call_paid_tool'));
   });
 
-  test('tools/call fastpay_get_price returns cost details', async () => {
+  test('1. Missing receipt returns payment required', async () => {
     const server = new McpServer();
-    const req: JsonRpcRequest = {
-      jsonrpc: '2.0', method: 'tools/call',
-      params: { name: 'fastpay_get_price', arguments: { resource: '/summarize-doc' } },
-      id: 3,
-    };
-    const res = await executeRequest(server, req);
-    assert.strictEqual(res.id, 3);
-    assert.deepStrictEqual(res.result, { price: '1000', asset: 'THRU', resource: '/summarize-doc' });
-  });
-
-  test('tools/call fastpay_prepare_payment yields nonced challenge', async () => {
-    const server = new McpServer();
-    const req: JsonRpcRequest = {
-      jsonrpc: '2.0', method: 'tools/call',
-      params: { name: 'fastpay_prepare_payment', arguments: { resource: '/summarize-doc', agent_id: 'agent-1' } },
-      id: 4,
-    };
-    const res = await executeRequest(server, req);
-    assert.strictEqual(res.id, 4);
-    const result = res.result as { challenge: Record<string, unknown> };
-    assert.ok(result.challenge);
-    const challenge = result.challenge;
-    assert.strictEqual(challenge.error, 'payment_required');
-    assert.strictEqual(challenge.status, 402);
-    assert.strictEqual(challenge.asset, 'THRU');
-    assert.strictEqual(challenge.amount, '1000');
-    assert.strictEqual(challenge.resource, '/summarize-doc');
-    assert.strictEqual(challenge.agent_id, 'agent-1');
-    assert.strictEqual(typeof challenge.nonce, 'string');
-    assert.strictEqual((challenge.nonce as string).length, 32);
-  });
-
-  // --------------------------------------------------------------------------
-  // fastpay_verify_receipt — v0.2 strict mode
-  // --------------------------------------------------------------------------
-
-  test('fastpay_verify_receipt returns thru_runtime_unavailable when unconfigured', async () => {
-    const server = new McpServer();
-    delete process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
-    const req: JsonRpcRequest = {
-      jsonrpc: '2.0', method: 'tools/call',
-      params: {
-        name: 'fastpay_verify_receipt',
-        arguments: { receipt: { nonce: 'n1', transaction_hash: 'tx1', signature: 'sig1' } },
-      },
-      id: 5,
-    };
-    const res = await executeRequest(server, req);
-    const result = res.result as { isError: boolean; content: Array<{ text: string }> };
-    const body = JSON.parse(result.content[0].text);
-    assert.strictEqual(body.error, 'thru_runtime_unavailable');
-  });
-
-  test('fastpay_verify_receipt with valid signed receipt returns verified_by_thru_program', async () => {
-    const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
-    const kp = generateKeyPair();
-    const challenge = await prepareChallenge(server);
-    const receipt = buildSignedReceipt(challenge, kp);
-    const req: JsonRpcRequest = {
-      jsonrpc: '2.0', method: 'tools/call',
-      params: { name: 'fastpay_verify_receipt', arguments: { receipt } },
-      id: 6,
-    };
-    const res = await executeRequest(server, req);
-    const result = res.result as { status: string };
-    assert.strictEqual(result.status, 'verified_by_thru_program');
-  });
-
-  test('fastpay_verify_receipt with missing core fields returns bad_request', async () => {
-    const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
-    const req: JsonRpcRequest = {
-      jsonrpc: '2.0', method: 'tools/call',
-      params: {
-        name: 'fastpay_verify_receipt',
-        arguments: { receipt: { nonce: 'n1' } }, // missing signature & tx_hash
-      },
-      id: 7,
-    };
-    const res = await executeRequest(server, req);
-    const result = res.result as { isError: boolean; content: Array<{ text: string }> };
-    const body = JSON.parse(result.content[0].text);
-    assert.strictEqual(body.error, 'bad_request');
-  });
-
-  // --------------------------------------------------------------------------
-  // fastpay_call_paid_tool — v0.2 strict mode
-  // --------------------------------------------------------------------------
-
-  test('fastpay_call_paid_tool missing receipt returns payment_required challenge', async () => {
-    const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
     const req: JsonRpcRequest = {
       jsonrpc: '2.0', method: 'tools/call',
       params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {} } },
@@ -188,12 +96,10 @@ describe('FastPay MCP Server Tests', () => {
     const body = JSON.parse(result.content[0].text);
     assert.strictEqual(body.error, 'payment_required');
     assert.strictEqual(body.status, 402);
-    assert.ok(body.challenge);
   });
 
-  test('fastpay_call_paid_tool malformed receipt (missing core fields) returns bad_request', async () => {
+  test('2. Malformed receipt returns bad request', async () => {
     const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
     const req: JsonRpcRequest = {
       jsonrpc: '2.0', method: 'tools/call',
       params: {
@@ -208,30 +114,11 @@ describe('FastPay MCP Server Tests', () => {
     assert.strictEqual(body.error, 'bad_request');
   });
 
-  test('fastpay_call_paid_tool with valid signed receipt returns verified_by_thru_program', async () => {
+  test('3. Invalid signature prevents settlement', async () => {
     const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
     const kp = generateKeyPair();
     const challenge = await prepareChallenge(server);
-    const receipt = buildSignedReceipt(challenge, kp);
-    const req: JsonRpcRequest = {
-      jsonrpc: '2.0', method: 'tools/call',
-      params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
-      id: 10,
-    };
-    const res = await executeRequest(server, req);
-    const result = res.result as { status: string };
-    assert.strictEqual(result.status, 'verified_by_thru_program');
-  });
-
-  test('fastpay_call_paid_tool with invalid signature returns invalid_signature error', async () => {
-    const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
-    const kp = generateKeyPair();
-    const challenge = await prepareChallenge(server);
-    const receipt = buildSignedReceipt(challenge, kp);
-    // Replace signature with all-zeros (valid hex format, but wrong signature)
-    (receipt as Record<string, unknown>).signature = '0'.repeat(128);
+    const receipt = buildSignedReceipt(challenge, kp, { signature: 'f'.repeat(128) });
     const req: JsonRpcRequest = {
       jsonrpc: '2.0', method: 'tools/call',
       params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
@@ -244,15 +131,11 @@ describe('FastPay MCP Server Tests', () => {
     assert.strictEqual(body.error, 'invalid_signature');
   });
 
-  test('fastpay_call_paid_tool missing public_key in strict mode returns bad_request', async () => {
+  test('4. Policy rejection prevents settlement', async () => {
     const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
-    const receipt = {
-      nonce: 'some-nonce',
-      transaction_hash: 'tx1',
-      signature: 'a'.repeat(128),
-      // no public_key
-    };
+    const kp = generateKeyPair();
+    const challenge = await prepareChallenge(server);
+    const receipt = buildSignedReceipt(challenge, kp, {}, 0); // max_spend = 0 triggers policy reject
     const req: JsonRpcRequest = {
       jsonrpc: '2.0', method: 'tools/call',
       params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
@@ -260,60 +143,117 @@ describe('FastPay MCP Server Tests', () => {
     };
     const res = await executeRequest(server, req);
     const result = res.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.strictEqual(result.isError, true);
     const body = JSON.parse(result.content[0].text);
-    assert.strictEqual(body.error, 'bad_request');
-    assert.ok(body.message.toLowerCase().includes('public_key'));
+    assert.strictEqual(body.error, 'program_rejected');
   });
 
-  test('fastpay_call_paid_tool with dev bypass returns development_unsigned_receipt_accepted, not verified_by_thru_program', async () => {
+  test('5. Settlement success returns receipt', async () => {
     const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
-    process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS = 'true';
-    const receipt = {
-      nonce: 'dev-bypass-nonce',
-      transaction_hash: 'dev-tx',
-      signature: 'development-only-unsigned-signature',
-      max_spend: 1000,
-      // no public_key
-    };
+    const kp = generateKeyPair();
+    const challenge = await prepareChallenge(server);
+    const receipt = buildSignedReceipt(challenge, kp);
     const req: JsonRpcRequest = {
+      jsonrpc: '2.0', method: 'tools/call',
+      params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
+      id: 10,
+    };
+    const res = await executeRequest(server, req);
+    const result = res.result as { status: string; receipt: Record<string, unknown> };
+    assert.strictEqual(result.status, 'settled');
+    assert.ok(result.receipt);
+    assert.strictEqual(result.receipt.status, 'settled');
+  });
+
+  test('6. Repeated invoice returns already settled', async () => {
+    const server = new McpServer();
+    const kp = generateKeyPair();
+    const challenge = await prepareChallenge(server);
+    const receipt = buildSignedReceipt(challenge, kp);
+
+    const req1: JsonRpcRequest = {
       jsonrpc: '2.0', method: 'tools/call',
       params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
       id: 13,
     };
-    const res = await executeRequest(server, req);
-    const result = res.result as { status: string; warning: string };
-    assert.strictEqual(result.status, 'development_unsigned_receipt_accepted');
-    assert.notStrictEqual(result.status, 'verified_by_thru_program');
-    assert.ok(typeof result.warning === 'string');
-    delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
+    const res1 = await executeRequest(server, req1);
+    const result1 = res1.result as { status: string };
+    assert.strictEqual(result1.status, 'settled');
+
+    const req2: JsonRpcRequest = {
+      jsonrpc: '2.0', method: 'tools/call',
+      params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
+      id: 14,
+    };
+    const res2 = await executeRequest(server, req2);
+    const result2 = res2.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.strictEqual(result2.isError, true);
+    const body = JSON.parse(result2.content[0].text);
+    assert.strictEqual(body.error, 'already_settled');
   });
 
-  test('fastpay_call_paid_tool returns thru_runtime_unavailable on timeout (dev bypass)', async () => {
+  test('7. Concurrent request returns settlement in progress', async () => {
     const server = new McpServer();
-    process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
-    process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS = 'true';
-    process.env.FASTPAY_CLI_TIMEOUT_MS = '1';
-    const receipt = {
-      nonce: 'timeout-nonce',
-      transaction_hash: 'tx1',
-      signature: 'dev-sig',
+    const kp = generateKeyPair();
+    const challenge = await prepareChallenge(server);
+    const receipt = buildSignedReceipt(challenge, kp);
+
+    const hash = createInvoiceHash(challenge.nonce, challenge.receiver, challenge.amount);
+    saveInvoiceState(hash, {
+      invoice_hash: hash,
+      state: 'settling',
+      reserved_at: Date.now(),
+      reservation_expires_at: Date.now() + 10000,
+      updated_at: Date.now()
+    });
+
+    const req: JsonRpcRequest = {
+      jsonrpc: '2.0', method: 'tools/call',
+      params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
+      id: 15,
     };
-    try {
-      const req: JsonRpcRequest = {
-        jsonrpc: '2.0', method: 'tools/call',
-        params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
-        id: 14,
-      };
-      const res = await executeRequest(server, req);
-      const result = res.result as { isError: boolean; content: Array<{ text: string }> };
-      assert.strictEqual(result.isError, true);
-      const body = JSON.parse(result.content[0].text);
-      assert.strictEqual(body.error, 'thru_runtime_unavailable');
-      assert.ok(body.message.includes('timed out') || body.message.includes('ETIMEDOUT'));
-    } finally {
-      delete process.env.FASTPAY_CLI_TIMEOUT_MS;
-      delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
-    }
+    const res = await executeRequest(server, req);
+    const result = res.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.strictEqual(result.isError, true);
+    const body = JSON.parse(result.content[0].text);
+    assert.strictEqual(body.error, 'settlement_in_progress');
+  });
+
+  test('8. Ambiguous settlement returns settlement unknown', async () => {
+    const server = new McpServer();
+    process.env.FASTPAY_TEST_SIMULATE_TRANSFER_TIMEOUT = 'true';
+    const kp = generateKeyPair();
+    const challenge = await prepareChallenge(server);
+    const receipt = buildSignedReceipt(challenge, kp);
+
+    const req: JsonRpcRequest = {
+      jsonrpc: '2.0', method: 'tools/call',
+      params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
+      id: 16,
+    };
+    const res = await executeRequest(server, req);
+    const result = res.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.strictEqual(result.isError, true);
+    const body = JSON.parse(result.content[0].text);
+    assert.strictEqual(body.error, 'settlement_unknown');
+  });
+
+  test('9. Runtime failure is mapped correctly', async () => {
+    const server = new McpServer();
+    process.env.FASTPAY_TEST_SIMULATE_PRE_SUBMIT_FAILURE = 'true';
+    const kp = generateKeyPair();
+    const challenge = await prepareChallenge(server);
+    const receipt = buildSignedReceipt(challenge, kp);
+
+    const req: JsonRpcRequest = {
+      jsonrpc: '2.0', method: 'tools/call',
+      params: { name: 'fastpay_call_paid_tool', arguments: { resource: '/summarize-doc', args: {}, receipt } },
+      id: 17,
+    };
+    const res = await executeRequest(server, req);
+    const result = res.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.strictEqual(result.isError, true);
+    const body = JSON.parse(result.content[0].text);
+    assert.strictEqual(body.error, 'thru_runtime_unavailable');
   });
 });

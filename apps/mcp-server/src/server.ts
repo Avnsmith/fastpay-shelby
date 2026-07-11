@@ -1,14 +1,17 @@
 import crypto from 'crypto';
 import {
+  verifyPolicy,
   verifySettlement,
+  verifyAndSettlePayment,
+  createInvoiceHash,
+  getInvoiceState,
+  verifyReceiptSignature,
   verifyCliAvailable,
   SignatureData,
-} from '@fastpay/sdk';
-import {
   isValidPublicKeyHex,
   isValidSignatureHex,
+  InvoiceChallenge
 } from '@fastpay/sdk';
-import type { InvoiceChallenge } from '@fastpay/sdk';
 
 // ---------------------------------------------------------------------------
 // JSON-RPC types
@@ -72,45 +75,6 @@ function errorResult(id: number | string, error: string, message: string): JsonR
     },
     id,
   };
-}
-
-function mapStatusToMcpResult(
-  id: number | string,
-  result: Awaited<ReturnType<typeof verifySettlement>>,
-): JsonRpcResponse {
-  switch (result.status) {
-    case 'verified_by_thru_program':
-      return {
-        jsonrpc: '2.0',
-        result: { status: 'verified_by_thru_program', message: 'Verification successful.' },
-        id,
-      };
-    case 'development_unsigned_receipt_accepted':
-      return {
-        jsonrpc: '2.0',
-        result: {
-          status: 'development_unsigned_receipt_accepted',
-          warning: result.warning,
-        },
-        id,
-      };
-    case 'program_rejected':
-      return errorResult(id, 'program_rejected', `Program execution reverted with code: ${result.userError}`);
-    case 'invalid_signature':
-      return errorResult(id, 'invalid_signature', result.message);
-    case 'invoice_expired':
-      return errorResult(id, 'invoice_expired', result.message);
-    case 'replay_detected':
-      return errorResult(id, 'replay_detected', result.message);
-    case 'bad_request':
-      return errorResult(id, 'bad_request', result.message);
-    default:
-      return errorResult(
-        id,
-        'thru_runtime_unavailable',
-        (result as { message?: string }).message ?? 'Unknown runtime error.',
-      );
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +330,184 @@ export class McpServer {
     }
   }
 
+  private async performMcpVerifyAndSettle(
+    receipt: Record<string, unknown>,
+    id: number | string,
+  ): Promise<JsonRpcResponse> {
+    const nonce = String(receipt.nonce);
+    const signature = String(receipt.signature);
+    const receiver = String(receipt.receiver || 'DEMO_MERCHANT_ACCOUNT');
+    const amount = receipt.amount ? Number(receipt.amount) : 1000;
+    const timeoutMs = process.env.FASTPAY_CLI_TIMEOUT_MS
+      ? parseInt(process.env.FASTPAY_CLI_TIMEOUT_MS, 10)
+      : 5000;
+
+    const signatureData = this.buildSignatureData(receipt, nonce);
+    if (signatureData instanceof Error) {
+      return errorResult(id, 'bad_request', signatureData.message);
+    }
+
+    const policyProgramId = process.env.FASTPAY_POLICY_PROGRAM_ID;
+    if (!policyProgramId) {
+      return errorResult(
+        id,
+        'thru_runtime_unavailable',
+        'Configuration Error: FASTPAY_POLICY_PROGRAM_ID environment variable is missing.',
+      );
+    }
+
+    const settlementProgramId = process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
+    if (!settlementProgramId) {
+      return errorResult(
+        id,
+        'thru_runtime_unavailable',
+        'Configuration Error: FASTPAY_SETTLEMENT_PROGRAM_ID environment variable is missing.',
+      );
+    }
+
+    const agentId = String(receipt.agent_id || receipt.public_key || 'default-agent');
+    const maxSpend = receipt.max_spend !== undefined ? Number(receipt.max_spend) : 1000;
+
+    const invoiceHash = createInvoiceHash(nonce, receiver, amount);
+
+    // 2. Retrieve and validate invoice state
+    const stateRecord = getInvoiceState(invoiceHash, nonce);
+    if (stateRecord.state === 'settled') {
+      return errorResult(id, 'already_settled', 'This invoice has already been settled.');
+    }
+    if (stateRecord.state === 'settling') {
+      return errorResult(id, 'settlement_in_progress', 'This invoice is currently settling.');
+    }
+    if (stateRecord.state === 'settlement_unknown') {
+      return errorResult(id, 'settlement_unknown', 'This invoice settlement status is unknown.');
+    }
+
+    // 3. Validate expiration
+    if (signatureData && Date.now() > signatureData.invoiceSnapshot.expires_at) {
+      return errorResult(id, 'invoice_expired', 'Invoice has expired.');
+    }
+
+    // 4. Verify Ed25519 signature
+    if (signatureData) {
+      const valid = verifyReceiptSignature(
+        signatureData.publicKey,
+        signatureData.signature,
+        signatureData.invoiceSnapshot,
+        signatureData.agentId
+      );
+      if (!valid) {
+        return errorResult(id, 'invalid_signature', 'Receipt signature verification failed.');
+      }
+    }
+
+    try {
+      // 5. Run policy verification without mutating settlement state
+      const policyRes = await verifyPolicy(policyProgramId, agentId, maxSpend, timeoutMs, signatureData ?? undefined);
+      if (
+        policyRes.status !== 'verified_by_thru_program' &&
+        policyRes.status !== 'development_unsigned_receipt_accepted'
+      ) {
+        if (policyRes.status === 'program_rejected') {
+          return errorResult(id, 'program_rejected', `Policy program execution reverted with code: ${policyRes.userError}`);
+        }
+        if (policyRes.status === 'invalid_signature') {
+          return errorResult(id, 'invalid_signature', policyRes.message);
+        }
+        if (policyRes.status === 'invoice_expired') {
+          return errorResult(id, 'invoice_expired', policyRes.message);
+        }
+        if (policyRes.status === 'replay_detected') {
+          return errorResult(id, 'already_settled', policyRes.message);
+        }
+        return errorResult(
+          id,
+          'thru_runtime_unavailable',
+          (policyRes as { message?: string }).message ?? 'Policy verification failed.',
+        );
+      }
+
+      // 6. Run settlement-program verification without mutating settlement state
+      const settleRes = await verifySettlement(
+        settlementProgramId,
+        nonce,
+        receiver,
+        amount,
+        signature,
+        timeoutMs,
+        signatureData ?? undefined,
+      );
+      if (
+        settleRes.status !== 'verified_by_thru_program' &&
+        settleRes.status !== 'development_unsigned_receipt_accepted'
+      ) {
+        if (settleRes.status === 'program_rejected') {
+          return errorResult(id, 'program_rejected', `Settlement program execution reverted with code: ${settleRes.userError}`);
+        }
+        if (settleRes.status === 'invalid_signature') {
+          return errorResult(id, 'invalid_signature', settleRes.message);
+        }
+        if (settleRes.status === 'invoice_expired') {
+          return errorResult(id, 'invoice_expired', settleRes.message);
+        }
+        if (settleRes.status === 'replay_detected') {
+          return errorResult(id, 'already_settled', settleRes.message);
+        }
+        return errorResult(
+          id,
+          'thru_runtime_unavailable',
+          (settleRes as { message?: string }).message ?? 'Settlement verification failed.',
+        );
+      }
+
+      // 7-9. Call verifyAndSettlePayment (reserves, submits, returns result)
+      const settleFinalRes = await verifyAndSettlePayment(
+        settlementProgramId,
+        nonce,
+        receiver,
+        amount,
+        signature,
+        agentId,
+        timeoutMs,
+        signatureData ?? undefined,
+      );
+
+      if ('invoice_hash' in settleFinalRes) {
+        return {
+          jsonrpc: '2.0',
+          result: {
+            status: 'settled',
+            receipt: settleFinalRes,
+          },
+          id,
+        };
+      } else {
+        // Map final VerificationResult
+        if (settleFinalRes.status === 'replay_detected') {
+          const checkState = getInvoiceState(invoiceHash, nonce);
+          if (checkState.state === 'settled') {
+            return errorResult(id, 'already_settled', settleFinalRes.message);
+          } else {
+            return errorResult(id, 'settlement_in_progress', settleFinalRes.message);
+          }
+        }
+        if (settleFinalRes.status === 'settlement_unknown') {
+          return errorResult(id, 'settlement_unknown', settleFinalRes.message);
+        }
+        if (settleFinalRes.status === 'thru_runtime_unavailable') {
+          return errorResult(id, 'thru_runtime_unavailable', settleFinalRes.message);
+        }
+        return errorResult(
+          id,
+          'thru_runtime_unavailable',
+          (settleFinalRes as { message?: string }).message ?? 'Settlement execution failed.',
+        );
+      }
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return errorResult(id, 'bad_request', `Verification failed: ${errMsg}`);
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // fastpay_verify_receipt
   // ---------------------------------------------------------------------------
@@ -387,15 +529,6 @@ export class McpServer {
       return errorResult(id, 'bad_request', 'Malformed payment receipt: missing required fields.');
     }
 
-    const settlementProgramId = process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
-    if (!settlementProgramId) {
-      return errorResult(
-        id,
-        'thru_runtime_unavailable',
-        'Configuration Error: FASTPAY_SETTLEMENT_PROGRAM_ID environment variable is missing.',
-      );
-    }
-
     const cliAvailable = await verifyCliAvailable();
     if (!cliAvailable) {
       return errorResult(
@@ -405,34 +538,7 @@ export class McpServer {
       );
     }
 
-    const nonce = String(receipt.nonce);
-    const signature = String(receipt.signature);
-    const receiver = String(receipt.receiver || 'DEMO_MERCHANT_ACCOUNT');
-    const amount = receipt.amount ? Number(receipt.amount) : 1000;
-    const timeoutMs = process.env.FASTPAY_CLI_TIMEOUT_MS
-      ? parseInt(process.env.FASTPAY_CLI_TIMEOUT_MS, 10)
-      : 5000;
-
-    const signatureData = this.buildSignatureData(receipt, nonce);
-    if (signatureData instanceof Error) {
-      return errorResult(id, 'bad_request', signatureData.message);
-    }
-
-    try {
-      const result = await verifySettlement(
-        settlementProgramId,
-        nonce,
-        receiver,
-        amount,
-        signature,
-        timeoutMs,
-        signatureData ?? undefined,
-      );
-      return mapStatusToMcpResult(id, result);
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      return errorResult(id, 'bad_request', `Verification failed: ${errMsg}`);
-    }
+    return this.performMcpVerifyAndSettle(receipt, id);
   }
 
   // ---------------------------------------------------------------------------
@@ -501,15 +607,6 @@ export class McpServer {
       return errorResult(id, 'bad_request', 'Malformed payment receipt: missing required fields.');
     }
 
-    const settlementProgramId = process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
-    if (!settlementProgramId) {
-      return errorResult(
-        id,
-        'thru_runtime_unavailable',
-        'Configuration Error: FASTPAY_SETTLEMENT_PROGRAM_ID environment variable is missing.',
-      );
-    }
-
     const cliAvailable = await verifyCliAvailable();
     if (!cliAvailable) {
       return errorResult(
@@ -519,34 +616,7 @@ export class McpServer {
       );
     }
 
-    const nonce = String(receipt.nonce);
-    const signature = String(receipt.signature);
-    const receiver = String(receipt.receiver || 'DEMO_MERCHANT_ACCOUNT');
-    const amount = receipt.amount ? Number(receipt.amount) : 1000;
-    const timeoutMs = process.env.FASTPAY_CLI_TIMEOUT_MS
-      ? parseInt(process.env.FASTPAY_CLI_TIMEOUT_MS, 10)
-      : 5000;
-
-    const signatureData = this.buildSignatureData(receipt, nonce);
-    if (signatureData instanceof Error) {
-      return errorResult(id, 'bad_request', signatureData.message);
-    }
-
-    try {
-      const result = await verifySettlement(
-        settlementProgramId,
-        nonce,
-        receiver,
-        amount,
-        signature,
-        timeoutMs,
-        signatureData ?? undefined,
-      );
-      return mapStatusToMcpResult(id, result);
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      return errorResult(id, 'bad_request', `Verification failed: ${errMsg}`);
-    }
+    return this.performMcpVerifyAndSettle(receipt, id);
   }
 
   // ---------------------------------------------------------------------------
