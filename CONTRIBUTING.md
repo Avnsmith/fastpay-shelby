@@ -1,157 +1,55 @@
 # Contributing to FastPay
 
-**FastPay is a developer preview.** It is not production software.
+## Release Status: FastPay v1.0.0-rc.1
 
-> The settlement program currently does not perform real payment settlement.
-> The Runtime Bridge only invokes deployed Thru programs and maps their execution results.
-> It does not add cryptographic verification, wallet verification, merchant payout, or production settlement.
+This document outlines the rules, guidelines, and onboarding steps for contributing to the FastPay project.
 
 ---
 
-## Prerequisites
+## 1. Contributor Rules & Architecture Constraints
 
-Before contributing or running the demo, you need:
+To maintain architectural integrity and prevent code quality issues, all contributions must respect the following rules:
 
-1. **Node.js** ≥ 18 with `npm` ≥ 9
-2. **Thru CLI** installed and on your `PATH`
-   - Install: follow [Thru DevKit setup](https://docs.thru.network)
-   - Verify: `thru --version`
-3. **Thru Alphanet account** funded via faucet
-   - Fund: `thru faucet`
-   - Check balance: `thru account balance`
-4. **RISC-V toolchain** (only needed if recompiling C programs)
-   - Installed automatically with the Thru DevKit
-
----
-
-## Getting Started
-
-### 1. Clone the repository
-
-```bash
-git clone <repo-url>
-cd ThruVM
-```
-
-### 2. Install dependencies
-
-```bash
-make install
-# or: npm install
-```
-
-### 3. Build all workspaces
-
-```bash
-npm run build
-```
-
-### 4. Run quality checks
-
-```bash
-npm run lint
-npm test
-```
-
-All 18 tests should pass with 0 failures.
+1. **Preserve Component Boundaries**:
+   - **Runtime Bridge** (`packages/sdk/src/bridge.ts`) remains the **sole owner** of settlement execution, balance-movement validation, on-chain state verification, and transaction submission.
+   - **Proxy** (`apps/proxy`) and **MCP Server** (`apps/mcp-server`) must remain **thin adapters**. They must only parse incoming requests, validate signatures/headers, and delegate all on-chain settlement work directly to the Runtime Bridge.
+2. **No Direct CLI Execution**:
+   - Do not invoke `thru` CLI subprocesses (`execFile('thru', ...)`) directly from Proxy, MCP, or tests. All network operations must go through the Runtime Bridge APIs.
+3. **No Fabricated Test Fields**:
+   - Tests must not manufacture or inject mock fields (like `receiver_balance_before`/`receiver_balance_after` in Proxy retry interceptors) that production code is required to return. Tests must assert the actual returned production payloads.
+4. **Testing Classifications**:
+   - The default CI test pipeline (`npm run test:ci`) must remain deterministic, fast, and entirely offline.
+   - Live integration checks requiring on-chain credentials or CLI connections must remain opt-in via `FASTPAY_RUN_LIVE_TESTS=true` and manual `workflow_dispatch` workflows.
+5. **Documentation Integrity**:
+   - Update all truthfulness and disclaimer statements in README, Status, and Security docs when any runtime behavior or limitation changes.
 
 ---
 
-## Running the End-to-End Demo
+## 2. Onboarding & Getting Started
 
-### Set required environment variables
+### Prerequisites
 
-Copy the example env file and fill in your values:
+- **Node.js** ≥ 22 with `npm`
+- **Thru CLI** (only required for live test executions)
 
-```bash
-cp .env.example .env
-# then edit .env, or export directly:
-export FASTPAY_POLICY_PROGRAM_ID=tafmJsPj7vzTzUONLzJsPOzSw1-dXUIp56qOPNm4JuPxiM
-export FASTPAY_SETTLEMENT_PROGRAM_ID=taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs
-export FASTPAY_CLI_TIMEOUT_MS=5000   # optional, default 5000ms
-```
+### Setting Up a Development Workspace
 
-### Run the demo
-
-```bash
-npm run demo:e2e
-# or:
-make demo
-```
-
-The demo walks through all six verification flows and prints a ✓ for each one.
-
-Expected output summary:
-
-```
-STEP 1 — Pre-flight Check           ✓ CLI available, env vars set
-STEP 2 — Missing Proof              ✓ HTTP 402 Payment Required
-STEP 3 — Policy Success             ✓ HTTP 200 verified_by_thru_program
-STEP 4 — Policy Rejection           ✓ HTTP 422 program_rejected (revert 204)
-STEP 5 — Missing Config             ✓ HTTP 502 thru_runtime_unavailable
-STEP 6 — MCP Paid Tool Flow         ✓ 402 / 400 / verified_by_thru_program
-```
-
----
-
-## Repository Structure
-
-```
-apps/
-  proxy/         HTTP 402 Proxy server
-  mcp-server/    Paid MCP tool server (stdio JSON-RPC)
-  dashboard/     Developer metric dashboard (skeleton)
-
-packages/
-  sdk/           Client SDK + Runtime Bridge
-  abi/           ABI definition files and TypeScript bindings
-
-programs/
-  fastpay-policy/      RISC-V C program — policy enforcement
-  fastpay-settlement/  RISC-V C program — settlement (mock)
-
-examples/
-  paid-research-tool/  End-to-end demo script
-
-docs/
-  ARCHITECTURE.md   Component topology and status mapping
-  LIMITATIONS.md    Authoritative limitations statement
-  FOUNDATION.md     Phase-by-phase build history
-```
-
----
-
-## Extending FastPay
-
-### Adding a Proxy route
-Edit `apps/proxy/src/server.ts`. Follow the existing `GET /api/resource` pattern. Call `verifyPolicy(...)` from `@fastpay/sdk` — do not spawn CLI subprocesses directly.
-
-### Adding an MCP tool
-Edit `apps/mcp-server/src/server.ts`. Add the tool definition to `tools/list` and a handler in `tools/call`. Call `verifySettlement(...)` from `@fastpay/sdk` for settlement flows.
-
-### Recompiling C programs
-```bash
-make -C programs/fastpay-policy
-make -C programs/fastpay-settlement
-```
-
-Do not change program logic without updating the ABI and redeploying.
-
-### Running with a custom program
-```bash
-export FASTPAY_POLICY_PROGRAM_ID=<your-program-id>
-export FASTPAY_SETTLEMENT_PROGRAM_ID=<your-program-id>
-npm run demo:e2e
-```
-
----
-
-## Known Limitations
-
-See [docs/LIMITATIONS.md](./docs/LIMITATIONS.md) for the full authoritative list.
-
-Short version:
-- No real payment settlement.
-- No cryptographic signature verification.
-- No wallet integration.
-- Alphanet only — no production deployment.
+1. **Clone the repository**:
+   ```bash
+   git clone <repo-url>
+   cd ThruVM
+   ```
+2. **Install dependencies**:
+   ```bash
+   npm install
+   ```
+3. **Build the workspaces**:
+   ```bash
+   npm run build
+   ```
+4. **Execute local validation checks**:
+   ```bash
+   npm run lint
+   npm run test:ci
+   ```
+   All 65 local tests must pass successfully.

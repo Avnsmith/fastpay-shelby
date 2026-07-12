@@ -1,44 +1,41 @@
 # Security Policy — FastPay
 
-**FastPay is a developer preview. It is not production-ready software.**
+## Release Status: FastPay v1.0.0-rc.1
 
-This document outlines the security model, unsupported assumptions, and disclosure process for FastPay v0.2.
-
----
-
-## Verbatim Truthfulness Statement
-
-> **v0.2:** FastPay performs local Ed25519 receipt signature verification before invoking the Thru Runtime Bridge.
->
-> FastPay does **not** yet perform real payment settlement.
-> The settlement program currently does not transfer funds, debit a wallet, or credit a receiver.
-> The Runtime Bridge only invokes deployed Thru programs and maps their execution results.
+> [!WARNING]
+> FastPay is a Release Candidate and is **not production-ready**.
+> FastPay remains limited to the documented native THRU settlement model and process-local settlement lifecycle protections.
 
 ---
 
-## Supported Security Model (v0.2)
+## Verified Security Controls
 
-The current developer preview supports the following local verification mechanisms:
-1. **Ed25519 Signature Verification**: Senders must cryptographically sign invoice challenges using an Ed25519 keypair. The bridge verifies this signature locally before executing the Thru program.
-2. **Deterministic Payload Binding**: The signing payload binds to the `agent_id`, `amount`, `expires_at`, `nonce`, `program`, `public_key`, `receiver`, and `resource` parameters in alphabetical sorted order.
-3. **Nonce Replay Prevention**: A local in-memory nonce cache rejects replayed transactions.
-4. **Invoice Expiration check**: Invoices with expired `expires_at` timestamps (subject to a clock skew buffer) are rejected.
-5. **Strict Gates**: By default, unsigned or malformed requests fail at the proxy and MCP tool boundary.
+FastPay v1.0.0-rc.1 implements the following security controls at the software layer:
+
+1. **Local Ed25519 Signature Verification**: Senders must sign invoice challenges using an RFC 8032 compliant Ed25519 keypair. The SDK/Proxy/MCP layers verify this signature locally before executing any settlement.
+2. **Canonical Signing Payload**: The signature binds the parameters (`agent_id`, `amount`, `expires_at`, `nonce`, `program`, `public_key`, `receiver`, and `resource`) in alphabetical sorted order to prevent tampering.
+3. **Expiry Validation**: Rejects invoices that have exceeded their `expires_at` timestamp.
+4. **Invoice Hash Lifecycle State Machine**: Tracks invoices via their hash key as `available`, `settling`, `settled`, or `settlement_unknown`.
+5. **Already-Settled Rejection**: Once an invoice enters the `'settled'` state, further settlement attempts are immediately blocked.
+6. **Settlement Unknown Handling**: If a network timeout or CLI subprocess failure occurs post-submission, the invoice enters `'settlement_unknown'` to block unsafe retries until state is verified.
+7. **Secure HTTPS Client**: Selected dynamically based on protocol and enforces strict TLS certificate checks.
+8. **No Global TLS Bypass**: Enforces standard hostname and certificate checking. Disabling via `rejectUnauthorized: false` or `NODE_TLS_REJECT_UNAUTHORIZED=0` is strictly forbidden.
 
 ---
 
-## Unsupported Security Assumptions
+## Known Security Limitations
 
-FastPay does **not** protect against the following attacks, which are out of scope for the current developer preview:
-1. **Double Spending**: Because there is no real ledger balance check or wallet state tracking, double-spending or signing multiple receipts exceeding actual on-chain balances is not blocked.
-2. **Sybil/Replay after Restart**: The nonce cache is in-memory; restarting the proxy or MCP server resets the cache, allowing nonces to be replayed.
-3. **On-Chain Cryptographic Execution**: Signature checking is performed entirely at the Node.js middleware layer. The deployed C smart contract (`fastpay_policy` or `fastpay_settlement`) does not cryptographically check the signature internally.
-4. **Denial of Service**: The local RPC connection to the Thru node is not rate-limited or protected against exhaustion.
+FastPay does **not** protect against the following issues, which are out of scope:
+
+1. **Process-Local Cache**: The lock files and nonce caches are process-local and stored in a local JSON file (`settled_nonces.json`). They are not distributed and do not support load-balanced setups.
+2. **No On-Chain Invoice State Persistence**: The double-settlement check is not written or persisted on-chain.
+3. **C Program Verification Boundary**: Signature validation is performed locally at the SDK/Proxy/MCP server layer. The deployed C smart contracts (`fastpay_policy.c` and `fastpay_settlement.c`) verify structural parameters but do not validate the cryptographic signature internally.
+4. **Unsafe Development Bypass**: The debug flag `FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS=true` is unsafe and must never be used in any production-like environment.
+5. **No Production Key Management**: FastPay does not store or manage private keys securely (e.g., using HSMs or secure enclaves). Key custody is the caller's responsibility.
+6. **No External Audit**: FastPay has not undergone a formal external security audit.
 
 ---
 
 ## Responsible Disclosure
 
-If you discover a security vulnerability in the FastPay codebase, please contact the development team privately. Do not open public GitHub issues.
-
-Please submit detailed report steps to `security@fastpay-preview.internal`.
+If you discover a security vulnerability, please report it privately. Do not open public GitHub issues. Submit reports to `security@fastpay-preview.internal`.

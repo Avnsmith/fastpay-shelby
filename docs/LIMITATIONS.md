@@ -1,74 +1,30 @@
 # FastPay — Known Limitations
 
-**FastPay is a developer preview.** This document is the authoritative record of what FastPay does not do.
+## Release Status: FastPay v1.0.0-rc.1
 
----
-
-## Verbatim Truthfulness Statement
-
-> **v0.2:** FastPay performs local Ed25519 receipt signature verification before invoking the Thru Runtime Bridge.
->
-> FastPay does **not** yet perform real payment settlement.
->
-> The settlement program currently does not transfer funds, debit a wallet, or credit a receiver.
->
-> The Runtime Bridge only invokes deployed Thru programs and maps their execution results.
+This document serves as the authoritative limitations record for FastPay v1.0.0-rc.1.
 
 ---
 
 ## What FastPay Does NOT Do
 
-### Payment Settlement
-- The settlement program does **not** transfer funds.
-- The settlement program does **not** debit a sender wallet.
-- The settlement program does **not** credit a receiver wallet.
-- No payout occurs when `verified_by_thru_program` is returned.
-
-### Wallet Integration
-- No wallet SDK (e.g., Phantom, MetaMask) is connected.
-- No on-chain wallet balance is checked.
-- The Ed25519 keypair used in v0.2 is generated locally by the client — it is not tied to any blockchain wallet.
-
-### Production Readiness
-- FastPay is running on Thru **Alphanet** (testnet). Alphanet resets periodically.
-- Program IDs are testnet-only and carry no monetary value.
-- No production deployment has been performed.
-- No security audit has been conducted.
-
-### Real Merchant Payout
-- The `receiver` field in the settlement payload is a placeholder (`DEMO_MERCHANT_ACCOUNT`).
-- No real merchant account receives funds.
+1. **No Multi-Token Settlement**: FastPay settles payments exclusively using native THRU tokens. Custom tokens, stablecoins, or multi-asset routing are not supported.
+2. **No Distributed Lifecycle State**: Lock files and double-settlement nonce caches (`settled_nonces.json`) are process-local and file-based. They do not support distributed clustering, load balancers, or multi-instance proxy configurations.
+3. **No On-Chain Invoice Persistence**: The invoice settlement status and double-settlement prevention records are held entirely at the application middleware layer. They are not written or persisted on-chain.
+4. **No Browser Wallet Connections**: FastPay uses locally generated Ed25519 key seeds. It does not integrate with Phantom, MetaMask, Solflare, or other browser wallet extensions.
+5. **No Functional Dashboard**: The developer metrics dashboard (`apps/dashboard`) remains a skeleton placeholder.
+6. **No Agent-to-Agent Protocols**: FastPay focuses on Client-to-API and Client-to-MCP pay-per-call. Direct peer-to-peer Agent negotiation is out of scope.
+7. **No Production Deployment Guarantee**: Deployed programs are hosted on Thru test networks (Alphanet/Devnet), which are subject to periodic wipes and resets.
+8. **No Completed External Audit**: The codebase has not undergone an independent external security audit and must not be used to manage high-value production funds.
 
 ---
 
-## What FastPay DOES Do (Verified, v0.2)
+## What FastPay DOES Do (Verified)
 
-| Claim | Evidence |
-|-------|----------|
-| HTTP 402 invoice challenge is issued on missing proof | Proxy test passes |
-| Malformed proofs return 400 bad_request | Proxy test passes |
-| Missing public_key returns 400 bad_request | v0.2 proxy test passes |
-| Invalid signature format returns 400 bad_request | v0.2 proxy test passes |
-| Invalid Ed25519 signature returns 401 invalid_signature | v0.2 proxy test passes |
-| Expired invoice returns 408 invoice_expired | v0.2 proxy test passes |
-| Replay nonce returns 409 replay_detected | v0.2 proxy test passes |
-| Valid Ed25519 signature proceeds to Thru CLI | v0.2 proxy test passes (200) |
-| Policy program reverts with code 204 on zero spend | Proxy test passes (422) |
-| Dev bypass returns development_unsigned_receipt_accepted | v0.2 proxy test passes |
-| Dev bypass never returns verified_by_thru_program | Assertion proven in tests |
-| Unsigned receipt rejected by default | v0.2 proxy test passes |
-| MCP tools enforce signature in strict mode | v0.2 MCP tests pass |
-| Ed25519 crypto: generateKeyPair, sign, verify | 19 wallet unit tests pass |
-| Policy program is deployed on Thru Alphanet | Program ID `tafmJsPj7vz…` active |
-| Settlement program is deployed on Thru Alphanet | Program ID `taYOO1zB049…` active |
-
----
-
-## Environment
-
-- **Network**: Thru Alphanet
-- **RPC Endpoint**: `rpc.alphanet.thru.org` (as configured by `thru` CLI)
-- **Toolchain**: RISC-V gcc 15.2.0 (`riscv64-unknown-elf-gcc`)
-- **Node.js**: TypeScript compiled to ESM (NodeNext)
-- **Cryptography**: Node.js native `crypto` module — Ed25519 (RFC 8032)
-
+- **HTTP 402 challenge negotiation**: Intercepts requests and issues challenges.
+- **Local Ed25519 Signature Verification**: Signs and locally verifies challenges via RFC 8032 Ed25519 crypto.
+- **On-Chain Native Transfers**: Runtime Bridge executes `thru txn execute` to submit real native THRU token transfers.
+- **Balance Verification Evidence**: Asserts balance changes on-chain before finalizing status.
+- **Process-Local Replay Protection**: Acquires synchronizing state locks and records settled nonces to prevent double-settlement.
+- **Dynamic Secure HTTPS client**: Enforces native Node.js TLS verification.
+- **Opt-in Live Integration Checks**: Supports optional on-chain test runs.

@@ -1,78 +1,65 @@
 # Support — FastPay
 
-This document explains the support scope for FastPay v0.2, how to run tests, and how to execute the developer demo.
+## Release Status: FastPay v1.0.0-rc.1
+
+This document explains how to perform developer verification and execute demonstrations for FastPay.
 
 ---
 
-## Verbatim Truthfulness Statement
+## 1. Deterministic Local Verification
 
-> **v0.2:** FastPay performs local Ed25519 receipt signature verification before invoking the Thru Runtime Bridge.
->
-> FastPay does **not** yet perform real payment settlement.
-> The settlement program currently does not transfer funds, debit a wallet, or credit a receiver.
-> The Runtime Bridge only invokes deployed Thru programs and maps their execution results.
+To perform deterministic offline checks of the SDK, Proxy, and MCP servers using mocked bridge executions:
 
----
-
-## Developer Preview Scope
-
-FastPay is a **developer preview** and is provided "as-is" without official production support. It is intended for:
-* Evaluation of the HTTP 402 challenge-response pattern.
-* Testing Model Context Protocol (MCP) paid tool integration.
-* Demonstrating local cryptographic signing and verification gates.
-
-Official support channels, production service level agreements (SLAs), and bug bounties for live assets are **not available** for this release.
+1. **Compile all workspaces**:
+   ```bash
+   npm run build
+   ```
+2. **Lint the codebase**:
+   ```bash
+   npm run lint
+   ```
+3. **Execute local test suites**:
+   ```bash
+   npm run test:ci
+   ```
 
 ---
 
-## How to Reproduce Tests
+## 2. Live Verification
 
-The test suite validates the wallet helpers, proxy server, and MCP tool handlers.
+To run integration tests against the live Thru Network (Devnet or Alphanet):
 
-### 1. Build the Monorepo
-Clean and compile all packages in the correct dependency order:
-```bash
-# Clear old builds
-find . -name "dist" -type d -exec rm -rf {} +
+1. **Prerequisites**:
+   - The `thru` CLI installed locally and available on your PATH.
+   - Active network connectivity to a reachable Thru RPC node.
+   - Deployed policy and settlement program IDs on the target network.
+   - A funded payer account and a valid receiver account address.
+2. **Configuration**:
+   ```bash
+   export FASTPAY_POLICY_PROGRAM_ID=<your-policy-program-id>
+   export FASTPAY_SETTLEMENT_PROGRAM_ID=<your-settlement-program-id>
+   export FASTPAY_RUN_LIVE_TESTS=true
+   ```
+3. **Execute Live Tests**:
+   ```bash
+   npm run test:live
+   ```
 
-# Build SDK src, proxy, MCP server, and tests in sequence
-npx tsc -p packages/sdk/tsconfig.src.json
-npx tsc -p apps/proxy/tsconfig.json
-npx tsc -p apps/mcp-server/tsconfig.json
-rm -rf packages/sdk/dist/src
-npx tsc -p packages/sdk/tsconfig.json
-```
-
-### 2. Run Tests
-To run all test suites across workspaces:
-```bash
-npm test
-```
-All tests run to completion and exit automatically.
+> [!WARNING]
+> **External Network Dependency**: Live verification connects to the external Thru network. Consensus delays, RPC timeouts, or network outages will block or fail these tests. If the network is unavailable, live tests should be skipped or run in mock mode.
 
 ---
 
-## How to Run the Demo
+## 3. Demo Modes
 
-The end-to-end demo performs a full simulation of the 402 negotiation, Ed25519 payload signature signing, policy execution, and MCP paid tool flows against live Thru Alphanet.
+FastPay supports two distinct demonstration pathways:
 
-### 1. Set Up Environment Variables
-Configure the deployed program IDs (see `.env.example`):
-```bash
-export FASTPAY_POLICY_PROGRAM_ID=tafmJsPj7vzTzUONLzJsPOzSw1-dXUIp56qOPNm4JuPxiM
-export FASTPAY_SETTLEMENT_PROGRAM_ID=taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs
-export FASTPAY_CLI_TIMEOUT_MS=5000
-export FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS=false
-```
+### Mocked / Offline Demonstration
 
-### 2. Run the Demo
-```bash
-make demo
-```
-This runs the full 6-step walkthrough demonstrating:
-1. Pre-flight config check.
-2. HTTP 402 challenge on missing receipt.
-3. HTTP 200 policy success using key generation and valid Ed25519 signing.
-4. HTTP 422 program rejection (revert 204) using a valid signature but setting `max_spend` to 0.
-5. HTTP 502 unavailable runtime mock check.
-6. MCP tool server paid flows (missing, malformed, and valid signed receipt tool calls).
+- **Command**: `npm run demo:e2e` (with `FASTPAY_RUN_LIVE_TESTS=false` or unset)
+- **Behavior**: Runs the full HTTP 402, Proxy retry, and MCP Paid Tool flows using mocked Runtime Bridge responses. Does not perform real on-chain transactions or require external network access.
+
+### Live Native THRU Settlement Demonstration
+
+- **Command**: `FASTPAY_RUN_LIVE_TESTS=true npm run demo:e2e`
+- **Behavior**: Connects to the active Thru network, automatically creates temporary test accounts, requests withdrawals from the network faucet, submits transactions on-chain via the `thru` CLI, and asserts exact payer/receiver balance changes.
