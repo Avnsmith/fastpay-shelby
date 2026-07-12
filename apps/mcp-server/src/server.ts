@@ -138,7 +138,7 @@ export class McpServer {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: {},
-            serverInfo: { name: 'fastpay-mcp-server', version: '0.3.0' },
+            serverInfo: { name: 'fastpay-mcp-server', version: '1.0.0-rc.1' },
           },
           id: id!,
         };
