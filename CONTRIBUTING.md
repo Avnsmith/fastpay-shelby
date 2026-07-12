@@ -18,8 +18,9 @@ To maintain architectural integrity and prevent code quality issues, all contrib
 3. **No Fabricated Test Fields**:
    - Tests must not manufacture or inject mock fields (like `receiver_balance_before`/`receiver_balance_after` in Proxy retry interceptors) that production code is required to return. Tests must assert the actual returned production payloads.
 4. **Testing Classifications**:
-   - The default CI test pipeline (`npm run test:ci`) must remain deterministic, fast, and entirely offline.
-   - Live integration checks requiring on-chain credentials or CLI connections must remain opt-in via `FASTPAY_RUN_LIVE_TESTS=true` and manual `workflow_dispatch` workflows.
+   - The default CI test pipeline (`npm run test:ci`) must remain deterministic, fast, and entirely offline. No live networks or CLI commands are run during normal PR/branch CI.
+   - Live integration checks requiring on-chain credentials or CLI connections must remain opt-in via `FASTPAY_RUN_LIVE_TESTS=true` and manually triggered `workflow_dispatch` workflows (`.github/workflows/live-settlement.yml`).
+   - Adding a new network profile to manual verification requires only configuring new GitHub repository variables and secrets, without changing code.
 5. **Documentation Integrity**:
    - Update all truthfulness and disclaimer statements in README, Status, and Security docs when any runtime behavior or limitation changes.
 

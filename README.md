@@ -64,14 +64,16 @@ SettlementReceipt
 
 ### Running Tests
 
-- **Deterministic CI-safe Tests** (uses mocked Runtime Bridge behavior):
+- **Deterministic CI-safe Tests** (uses mocked Runtime Bridge behavior, run automatically on PRs):
   ```bash
   npm run test:ci
   ```
-- **Optional Live Integration Tests** (requires on-chain access):
+- **Optional Live Integration Tests** (requires on-chain access, run locally):
   ```bash
   FASTPAY_RUN_LIVE_TESTS=true npm run test:live
   ```
+- **Manual Live Network Verification Workflow** (manually triggered via GitHub Actions):
+  Uses `.github/workflows/live-settlement.yml` to run verification on Devnet, Testnet, or Mainnet with dynamic RPC/Explorer config. Check [SUPPORT.md](./SUPPORT.md) for required repository variables and secrets.
 
 ### Developer Demo
 

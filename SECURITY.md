@@ -20,6 +20,7 @@ FastPay v1.0.0-rc.1 implements the following security controls at the software l
 6. **Settlement Unknown Handling**: If a network timeout or CLI subprocess failure occurs post-submission, the invoice enters `'settlement_unknown'` to block unsafe retries until state is verified.
 7. **Secure HTTPS Client**: Selected dynamically based on protocol and enforces strict TLS certificate checks.
 8. **No Global TLS Bypass**: Enforces standard hostname and certificate checking. Disabling via `rejectUnauthorized: false` or `NODE_TLS_REJECT_UNAUTHORIZED=0` is strictly forbidden.
+9. **Mainnet Safety Gate**: The manual verification workflow disables live settlement transactions on Mainnet by default, requiring explicit input confirmation and blocking automatic demo execution to protect real funds.
 
 ---
 

@@ -1,0 +1,372 @@
+name: FastPay Live Network Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      network:
+        description: 'Target Thru Network Profile'
+        required: true
+        type: choice
+        options:
+          - devnet
+          - testnet
+          - mainnet
+        default: devnet
+      run_demo:
+        description: 'Run the E2E Developer Demo after tests'
+        required: true
+        type: boolean
+        default: false
+      settlement_amount:
+        description: 'Settlement token amount (safe integer, max 1000)'
+        required: true
+        type: string
+        default: '1'
+      evidence_retention_days:
+        description: 'Days to retain evidence artifacts (1-90)'
+        required: true
+        type: string
+        default: '7'
+      confirm_mainnet:
+        description: 'Confirm Mainnet execution (type exactly: I_UNDERSTAND_THIS_MOVES_REAL_FUNDS)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  live-settlement:
+    name: Live Settlement Verification
+    runs-on: ubuntu-latest
+
+    env:
+      THRU_CLI_VERSION: '0.2.38'
+      FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS: 'false'
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Build and Offline Checks
+        run: |
+          npm run build
+          npm run lint
+          npm run test:ci
+
+      - name: Execute Live Verification Pipeline
+        id: run_pipeline
+        run: |
+          # Prevent command echo of secrets
+          set +x
+
+          # Initialize result classifications
+          CLASSIFICATION="LIVE TESTS FAILED"
+
+          echo "=== Step 5 & 6: Resolve & Validate Configuration ==="
+          NETWORK="${{ github.event.inputs.network }}"
+          AMOUNT="${{ github.event.inputs.settlement_amount }}"
+          RETENTION="${{ github.event.inputs.evidence_retention_days }}"
+          CONFIRM_MAINNET="${{ github.event.inputs.confirm_mainnet }}"
+          RUN_DEMO="${{ github.event.inputs.run_demo }}"
+
+          # Validate basic inputs
+          if ! [[ "$AMOUNT" =~ ^[0-9]+$ ]] || [ "$AMOUNT" -le 0 ] || [ "$AMOUNT" -gt 1000 ]; then
+            echo "Error: Invalid settlement amount input (must be positive integer <= 1000): $AMOUNT"
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          if ! [[ "$RETENTION" =~ ^[0-9]+$ ]] || [ "$RETENTION" -lt 1 ] || [ "$RETENTION" -gt 90 ]; then
+            echo "Error: Invalid evidence retention days (must be integer 1-90): $RETENTION"
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Map network configs from variables
+          if [ "$NETWORK" = "devnet" ]; then
+            RPC_URL="${{ vars.FASTPAY_DEVNET_RPC_URL }}"
+            EXPLORER_URL="${{ vars.FASTPAY_DEVNET_EXPLORER_URL }}"
+            POLICY_PROGRAM_ID="${{ vars.FASTPAY_DEVNET_POLICY_PROGRAM_ID }}"
+            SETTLEMENT_PROGRAM_ID="${{ vars.FASTPAY_DEVNET_SETTLEMENT_PROGRAM_ID }}"
+          elif [ "$NETWORK" = "testnet" ]; then
+            RPC_URL="${{ vars.FASTPAY_TESTNET_RPC_URL }}"
+            EXPLORER_URL="${{ vars.FASTPAY_TESTNET_EXPLORER_URL }}"
+            POLICY_PROGRAM_ID="${{ vars.FASTPAY_TESTNET_POLICY_PROGRAM_ID }}"
+            SETTLEMENT_PROGRAM_ID="${{ vars.FASTPAY_TESTNET_SETTLEMENT_PROGRAM_ID }}"
+          elif [ "$NETWORK" = "mainnet" ]; then
+            RPC_URL="${{ vars.FASTPAY_MAINNET_RPC_URL }}"
+            EXPLORER_URL="${{ vars.FASTPAY_MAINNET_EXPLORER_URL }}"
+            POLICY_PROGRAM_ID="${{ vars.FASTPAY_MAINNET_POLICY_PROGRAM_ID }}"
+            SETTLEMENT_PROGRAM_ID="${{ vars.FASTPAY_MAINNET_SETTLEMENT_PROGRAM_ID }}"
+          else
+            echo "Error: Unknown network profile: $NETWORK"
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Validate configuration is present
+          if [ -z "$RPC_URL" ] || [ -z "$POLICY_PROGRAM_ID" ] || [ -z "$SETTLEMENT_PROGRAM_ID" ]; then
+            echo "Error: Configuration variables missing for network profile: $NETWORK"
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Mainnet safety gate
+          if [ "$NETWORK" = "mainnet" ]; then
+            if [ "$CONFIRM_MAINNET" != "I_UNDERSTAND_THIS_MOVES_REAL_FUNDS" ]; then
+              echo "Error: Mainnet confirmation missing or incorrect."
+              echo "LIVE TESTS MISCONFIGURED"
+              echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+              exit 1
+            fi
+            
+            # Settlement is disabled on mainnet by default in this stage
+            echo "Safety: Settlement execution is disabled on Mainnet by default in this release candidate."
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Verify sensitive secrets are present
+          LIVE_PAYER_SEED="${{ secrets.FASTPAY_LIVE_PAYER_PRIVATE_SEED }}"
+          LIVE_PAYER_PUBKEY="${{ secrets.FASTPAY_LIVE_PAYER_PUBLIC_KEY }}"
+          LIVE_RECEIVER="${{ secrets.FASTPAY_LIVE_RECEIVER_ACCOUNT }}"
+
+          if [ -z "$LIVE_PAYER_SEED" ] || [ -z "$LIVE_PAYER_PUBKEY" ] || [ -z "$LIVE_RECEIVER" ]; then
+            echo "Error: Required signing secrets or receiver accounts are missing."
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          if [ "$LIVE_PAYER_PUBKEY" = "$LIVE_RECEIVER" ]; then
+            echo "Error: Payer public key and receiver account cannot be identical."
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Setup environment variable outputs
+          echo "FASTPAY_NETWORK=$NETWORK" >> $GITHUB_ENV
+          echo "FASTPAY_RPC_URL=$RPC_URL" >> $GITHUB_ENV
+          echo "FASTPAY_EXPLORER_URL=$EXPLORER_URL" >> $GITHUB_ENV
+          echo "FASTPAY_POLICY_PROGRAM_ID=$POLICY_PROGRAM_ID" >> $GITHUB_ENV
+          echo "FASTPAY_SETTLEMENT_PROGRAM_ID=$SETTLEMENT_PROGRAM_ID" >> $GITHUB_ENV
+          echo "FASTPAY_RUN_LIVE_TESTS=true" >> $GITHUB_ENV
+          echo "FASTPAY_SETTLEMENT_AMOUNT=$AMOUNT" >> $GITHUB_ENV
+
+          echo "=== Step 7 & 8: Install and Configure Thru Environment ==="
+          # Install pinned Thru CLI
+          npm install -g thru@$THRU_CLI_VERSION
+          if [ $? -ne 0 ]; then
+            echo "Error: Failed to install Thru CLI version $THRU_CLI_VERSION"
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          thru --version
+
+          # Create temp configuration dir
+          mkdir -p $RUNNER_TEMP/fastpay-thru
+          mkdir -p ~/.thru/cli
+
+          # Load config if B64 is provided
+          THRU_CONFIG_B64="${{ secrets.FASTPAY_THRU_CONFIG_B64 }}"
+          if [ -n "$THRU_CONFIG_B64" ]; then
+            echo "$THRU_CONFIG_B64" | base64 -d > $RUNNER_TEMP/fastpay-thru/config.yaml
+            cp $RUNNER_TEMP/fastpay-thru/config.yaml ~/.thru/cli/config.yaml
+          fi
+
+          echo "=== Step 9: Network Health Preflight ==="
+          # Verify connection to RPC URL
+          # Use health or getversion command to check if online
+          thru --json getversion
+          RPC_STATUS=$?
+          if [ $RPC_STATUS -ne 0 ]; then
+            echo "Error: Endpoint $RPC_URL is unreachable."
+            echo "LIVE TESTS BLOCKED BY EXTERNAL NETWORK"
+            echo "classification=LIVE TESTS BLOCKED BY EXTERNAL NETWORK" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Validate program existences
+          thru program info $POLICY_PROGRAM_ID > /dev/null
+          if [ $? -ne 0 ]; then
+            echo "Error: Deployed policy program $POLICY_PROGRAM_ID not found."
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          thru program info $SETTLEMENT_PROGRAM_ID > /dev/null
+          if [ $? -ne 0 ]; then
+            echo "Error: Deployed settlement program $SETTLEMENT_PROGRAM_ID not found."
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Check payer balance
+          PAYER_BAL_RAW=$(thru account balance $LIVE_PAYER_PUBKEY)
+          if [ $? -ne 0 ]; then
+            echo "Error: Payer account does not exist or cannot be fetched."
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Extract number from raw output (assuming format like "balance: 5000 THRU" or similar)
+          PAYER_BAL=$(echo "$PAYER_BAL_RAW" | grep -Eo '[0-9]+' | head -n 1)
+          if [ -z "$PAYER_BAL" ] || [ "$PAYER_BAL" -lt "$AMOUNT" ]; then
+            echo "Error: Payer account $LIVE_PAYER_PUBKEY has insufficient funds ($PAYER_BAL_RAW)."
+            echo "LIVE TESTS MISCONFIGURED"
+            echo "classification=LIVE TESTS MISCONFIGURED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          echo "=== Step 10: Capture Before-State ==="
+          # Get receiver balance before
+          REC_BAL_BEFORE_RAW=$(thru account balance $LIVE_RECEIVER)
+          REC_BAL_BEFORE=$(echo "$REC_BAL_BEFORE_RAW" | grep -Eo '[0-9]+' | head -n 1)
+
+          echo "Payer Address: $LIVE_PAYER_PUBKEY"
+          echo "Receiver Address: $LIVE_RECEIVER"
+          echo "Payer Balance Before: $PAYER_BAL"
+          echo "Receiver Balance Before: $REC_BAL_BEFORE"
+
+          # Save before-state to temporary files for summary phase
+          echo "$PAYER_BAL" > $RUNNER_TEMP/payer_before
+          echo "$REC_BAL_BEFORE" > $RUNNER_TEMP/receiver_before
+
+          echo "=== Step 11: Run Live Tests ==="
+          # Execute test suite with network vars
+          # Capture test results and receipt output
+          npm run test:live
+          TEST_STATUS=$?
+          if [ $TEST_STATUS -ne 0 ]; then
+            echo "Error: Live integration test suite failed."
+            echo "LIVE TESTS FAILED"
+            echo "classification=LIVE TESTS FAILED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          echo "=== Step 12: Run Live Demo Conditionally ==="
+          if [ "$RUN_DEMO" = "true" ]; then
+            # Run the E2E demo locally using live parameters
+            FASTPAY_POLICY_PROGRAM_ID=$POLICY_PROGRAM_ID \
+            FASTPAY_SETTLEMENT_PROGRAM_ID=$SETTLEMENT_PROGRAM_ID \
+            npm run demo:e2e
+            DEMO_STATUS=$?
+            if [ $DEMO_STATUS -ne 0 ]; then
+              echo "Error: Live end-to-end developer demo failed."
+              echo "LIVE TESTS FAILED"
+              echo "classification=LIVE TESTS FAILED" >> $GITHUB_OUTPUT
+              exit 1
+            fi
+          fi
+
+          echo "=== Step 13 & 14: Capture After-State & Verify Accounting ==="
+          PAYER_BAL_AFTER_RAW=$(thru account balance $LIVE_PAYER_PUBKEY)
+          PAYER_BAL_AFTER=$(echo "$PAYER_BAL_AFTER_RAW" | grep -Eo '[0-9]+' | head -n 1)
+
+          REC_BAL_AFTER_RAW=$(thru account balance $LIVE_RECEIVER)
+          REC_BAL_AFTER=$(echo "$REC_BAL_AFTER_RAW" | grep -Eo '[0-9]+' | head -n 1)
+
+          echo "Payer Balance After: $PAYER_BAL_AFTER"
+          echo "Receiver Balance After: $REC_BAL_AFTER"
+
+          # Assert balances changed correctly
+          # receiver_after - receiver_before == settlement_amount
+          REC_DIFF=$((REC_BAL_AFTER - REC_BAL_BEFORE))
+          PAYER_DIFF=$((PAYER_BAL - PAYER_BAL_AFTER))
+
+          if [ "$REC_DIFF" -ne "$AMOUNT" ]; then
+            echo "Accounting Error: Receiver balance did not increase by settlement amount (expected: $AMOUNT, got: $REC_DIFF)"
+            echo "LIVE TESTS FAILED"
+            echo "classification=LIVE TESTS FAILED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          if [ "$PAYER_DIFF" -lt "$AMOUNT" ]; then
+            echo "Accounting Error: Payer balance decrease was less than settlement amount (expected: >=$AMOUNT, got: $PAYER_DIFF)"
+            echo "LIVE TESTS FAILED"
+            echo "classification=LIVE TESTS FAILED" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          echo "=== Live Verification Successful ==="
+          echo "LIVE TESTS PASSED"
+          echo "classification=LIVE TESTS PASSED" >> $GITHUB_OUTPUT
+
+          # Write audit states for sanitization step
+          echo "$PAYER_BAL_AFTER" > $RUNNER_TEMP/payer_after
+          echo "$REC_BAL_AFTER" > $RUNNER_TEMP/receiver_after
+
+      - name: Sanitize and Export Evidence
+        if: always()
+        run: |
+          mkdir -p evidence_output
+          CLASSIFICATION="${{ steps.run_pipeline.outputs.classification }}"
+          if [ -z "$CLASSIFICATION" ]; then
+            CLASSIFICATION="LIVE TESTS FAILED"
+          fi
+
+          # Gather safe stats
+          echo "Workflow Run ID: ${{ github.run_id }}" >> evidence_output/report.txt
+          echo "Git Commit SHA: ${{ github.sha }}" >> evidence_output/report.txt
+          echo "Selected Network: ${{ github.event.inputs.network }}" >> evidence_output/report.txt
+          echo "Thru CLI Version: $THRU_CLI_VERSION" >> evidence_output/report.txt
+          echo "Policy Program ID: ${{ env.FASTPAY_POLICY_PROGRAM_ID }}" >> evidence_output/report.txt
+          echo "Settlement Program ID: ${{ env.FASTPAY_SETTLEMENT_PROGRAM_ID }}" >> evidence_output/report.txt
+          echo "Payer Address: ${{ secrets.FASTPAY_LIVE_PAYER_PUBLIC_KEY }}" >> evidence_output/report.txt
+          echo "Receiver Address: ${{ secrets.FASTPAY_LIVE_RECEIVER_ACCOUNT }}" >> evidence_output/report.txt
+          echo "Settlement Amount: ${{ github.event.inputs.settlement_amount }}" >> evidence_output/report.txt
+          echo "Result Classification: $CLASSIFICATION" >> evidence_output/report.txt
+
+          # Read balances if available
+          if [ -f $RUNNER_TEMP/payer_before ]; then
+            echo "Payer Balance Before: $(cat $RUNNER_TEMP/payer_before)" >> evidence_output/report.txt
+            echo "Payer Balance After: $(cat $RUNNER_TEMP/payer_after)" >> evidence_output/report.txt
+            echo "Receiver Balance Before: $(cat $RUNNER_TEMP/receiver_before)" >> evidence_output/report.txt
+            echo "Receiver Balance After: $(cat $RUNNER_TEMP/receiver_after)" >> evidence_output/report.txt
+          fi
+
+          # Safe construction of Explorer URL if configured
+          BASE_EXP_URL="${{ env.FASTPAY_EXPLORER_URL }}"
+          if [ -n "$BASE_EXP_URL" ]; then
+            echo "Explorer URL: $BASE_EXP_URL" >> evidence_output/report.txt
+          fi
+
+          echo "=============================================="
+          echo "             FINAL VERDICT:"
+          echo "             $CLASSIFICATION"
+          echo "=============================================="
+
+      - name: Upload Sanitized Evidence Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastpay-live-settlement-${{ github.event.inputs.network }}-${{ github.run_id }}
+          path: evidence_output/
+          retention-days: ${{ fromJSON(github.event.inputs.evidence_retention_days) }}
+
+      - name: Cleanup Temporary Credentials and Config
+        if: always()
+        run: |
+          echo "Cleaning up temporary signing keys, configs, and account aliases..."
+          rm -rf $RUNNER_TEMP/fastpay-thru
+          rm -rf ~/.thru
+          echo "Cleanup complete."
