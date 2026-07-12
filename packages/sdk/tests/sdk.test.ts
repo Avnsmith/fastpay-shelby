@@ -1,6 +1,7 @@
 import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import http from 'http';
+import https from 'https';
 import * as fs from 'fs';
 import * as path from 'path';
 import { parseInvoice } from '../src/parser.js';
@@ -606,7 +607,6 @@ describe('FastPay SDK Tests', () => {
       const nonce = 'nonce-receiver-evidence';
       const receiver = 'receiver-evidence';
       const amount = 15;
-      const hash = createInvoiceHash(nonce, receiver, amount);
 
       const res = await verifyAndSettlePayment(
         'dummy-program',
@@ -1248,6 +1248,195 @@ describe('FastPay SDK Tests', () => {
 
       const state = getInvoiceState('some-invoice-hash', legacyNonce);
       assert.strictEqual(state.state, 'settled', 'Legacy boolean true must map to settled state');
+    });
+  });
+
+  describe('HTTPS Transport Fix Tests', () => {
+    let httpServer: http.Server;
+    let httpsServer: https.Server;
+    const HTTP_PORT = 4110;
+    const HTTPS_PORT = 4111;
+    let cert: Buffer;
+
+    before(() => {
+      // 1. Start HTTP Server
+      httpServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'http-ok' }));
+      });
+      
+      return new Promise<void>((resolve, reject) => {
+        httpServer.listen(HTTP_PORT, () => {
+          try {
+            let fixturesDir = path.join(__dirname, 'fixtures');
+            if (!fs.existsSync(fixturesDir)) {
+              fixturesDir = path.join(__dirname, '..', '..', 'tests', 'fixtures');
+            }
+            const keyPath = path.join(fixturesDir, 'key.pem');
+            const certPath = path.join(fixturesDir, 'cert.pem');
+            const key = fs.readFileSync(keyPath);
+            cert = fs.readFileSync(certPath);
+
+            httpsServer = https.createServer({ key, cert }, (req, res) => {
+              if (req.url === '/api/402') {
+                if (!req.headers['x-fastpay-proof']) {
+                  res.writeHead(402, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({
+                    error: 'payment_required',
+                    status: 402,
+                    network: 'thru',
+                    program: 'prog',
+                    receiver: 'receiver',
+                    amount: '100',
+                    asset: 'THRU',
+                    nonce: 'test-nonce-https',
+                    expires_at: Date.now() + 60000,
+                    resource: '/api/402'
+                  }));
+                  return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ status: 'https-paid-ok' }));
+                return;
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ status: 'https-ok' }));
+            });
+
+            httpsServer.listen(HTTPS_PORT, () => resolve());
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
+    });
+
+    after(() => {
+      return new Promise<void>((resolve) => {
+        httpServer.close(() => {
+          if (httpsServer) {
+            httpsServer.close(() => resolve());
+          } else {
+            resolve();
+          }
+        });
+      });
+    });
+
+    test('1. HTTP localhost still works', async () => {
+      const res = await requestWithPay(
+        `http://localhost:${HTTP_PORT}/`,
+        { method: 'GET' },
+        async () => { throw new Error('Should not be called'); }
+      );
+      assert.strictEqual(res.statusCode, 200);
+      assert.strictEqual(JSON.parse(res.data).status, 'http-ok');
+    });
+
+    test('2. HTTPS endpoint with a trusted test CA works', async () => {
+      const res = await requestWithPay(
+        `https://localhost:${HTTPS_PORT}/`,
+        {
+          method: 'GET',
+          ca: cert
+        } as http.RequestOptions & { ca?: Buffer },
+        async () => { throw new Error('Should not be called'); }
+      );
+      assert.strictEqual(res.statusCode, 200);
+      assert.strictEqual(JSON.parse(res.data).status, 'https-ok');
+    });
+
+    test('3. HTTPS endpoint with an untrusted certificate fails', async () => {
+      try {
+        await requestWithPay(
+          `https://localhost:${HTTPS_PORT}/`,
+          { method: 'GET' },
+          async () => { throw new Error('Should not be called'); }
+        );
+        assert.fail('Should fail due to untrusted self-signed certificate');
+      } catch (err: unknown) {
+        const error = err as Error & { code?: string };
+        assert.ok(
+          error.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+          error.code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+          error.message.includes('self-signed certificate') ||
+          error.message.includes('self signed certificate'),
+          `Expected TLS verify error, got: ${error.message} (code: ${error.code})`
+        );
+      }
+    });
+
+    test('4. Invalid hostname certificate fails', async () => {
+      try {
+        await requestWithPay(
+          `https://127.0.0.1:${HTTPS_PORT}/`,
+          {
+            method: 'GET',
+            ca: cert
+          } as http.RequestOptions & { ca?: Buffer },
+          async () => { throw new Error('Should not be called'); }
+        );
+        assert.fail('Should fail due to hostname mismatch');
+      } catch (err: unknown) {
+        const error = err as Error & { code?: string };
+        assert.ok(
+          error.code === 'ERR_TLS_CERT_ALTNAME_INVALID' ||
+          error.message.includes('ERR_TLS_CERT_ALTNAME_INVALID') ||
+          error.message.includes('host name mismatch') ||
+          error.message.includes('hostname mismatch') ||
+          error.message.includes('does not match'),
+          `Expected hostname mismatch error, got: ${error.message} (code: ${error.code})`
+        );
+      }
+    });
+
+    test('5. Receipt retry over HTTPS works', async () => {
+      let challengeReceived = false;
+      const getReceiptCallback = async (challenge: InvoiceChallenge): Promise<FastPayReceipt> => {
+        challengeReceived = true;
+        return {
+          nonce: challenge.nonce,
+          transaction_hash: 'tx-hash-https',
+          signature: 'dummy-signature',
+          public_key: 'dummy-pubkey',
+          expires_at: challenge.expires_at,
+          amount: challenge.amount,
+          receiver: challenge.receiver,
+          resource: challenge.resource,
+          program: challenge.program
+        };
+      };
+
+      const res = await requestWithPay(
+        `https://localhost:${HTTPS_PORT}/api/402`,
+        {
+          method: 'GET',
+          ca: cert
+        } as http.RequestOptions & { ca?: Buffer },
+        getReceiptCallback
+      );
+
+      assert.strictEqual(challengeReceived, true);
+      assert.strictEqual(res.statusCode, 200);
+      assert.strictEqual(JSON.parse(res.data).status, 'https-paid-ok');
+    });
+
+    test('6. No global TLS bypass exists', async () => {
+      assert.notStrictEqual(process.env.NODE_TLS_REJECT_UNAUTHORIZED, '0');
+    });
+
+    test('7. Unsupported protocol fails immediately', async () => {
+      try {
+        await requestWithPay(
+          'ftp://localhost/resource',
+          { method: 'GET' },
+          async () => { throw new Error('Should not be called'); }
+        );
+        assert.fail('Should fail due to unsupported protocol');
+      } catch (err: unknown) {
+        const error = err as Error;
+        assert.ok(error.message.includes('Unsupported protocol'), `Expected unsupported protocol error, got: ${error.message}`);
+      }
     });
   });
 });

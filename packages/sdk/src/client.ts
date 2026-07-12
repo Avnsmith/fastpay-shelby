@@ -1,4 +1,5 @@
 import http from 'http';
+import https from 'https';
 import { parseInvoice } from './parser.js';
 import { serializeReceipt } from './serializer.js';
 import { InvoiceChallenge, FastPayReceipt } from './types.js';
@@ -9,16 +10,24 @@ function performRequest(
 ): Promise<{ statusCode: number; data: string; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const parsedUrl = new URL(url);
+
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return reject(new Error(`Unsupported protocol: ${parsedUrl.protocol}`));
+    }
+
+    const clientModule = parsedUrl.protocol === 'https:' ? https : http;
+
     const combinedOptions: http.RequestOptions = {
+      ...options,
       protocol: parsedUrl.protocol,
       hostname: parsedUrl.hostname,
-      port: parsedUrl.port,
+      port: parsedUrl.port ? parseInt(parsedUrl.port, 10) : undefined,
       path: parsedUrl.pathname + parsedUrl.search,
       method: options.method || 'GET',
       headers: { ...options.headers },
     };
 
-    const req = http.request(combinedOptions, (res) => {
+    const req = clientModule.request(combinedOptions, (res) => {
       let data = '';
       res.on('data', (chunk) => {
         data += chunk;
