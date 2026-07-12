@@ -111,6 +111,8 @@ describe('FastPay SDK Tests', () => {
       10,
       100,
       90,
+      50,
+      60,
     );
 
     assert.strictEqual(receipt.invoice_hash, 'hash-123');
@@ -122,6 +124,8 @@ describe('FastPay SDK Tests', () => {
     assert.strictEqual(receipt.status, 'settled');
     assert.strictEqual(receipt.payer_balance_before, 100);
     assert.strictEqual(receipt.payer_balance_after, 90);
+    assert.strictEqual(receipt.receiver_balance_before, 50);
+    assert.strictEqual(receipt.receiver_balance_after, 60);
     assert.ok(receipt.timestamp > 0);
   });
 
@@ -181,6 +185,10 @@ describe('FastPay SDK Tests', () => {
       delete process.env.FASTPAY_TEST_SIMULATE_TRANSFER_TIMEOUT;
       delete process.env.FASTPAY_TEST_SIMULATE_PRE_SUBMIT_FAILURE;
       delete process.env.FASTPAY_PROVE_NOT_SUBMITTED;
+      delete process.env.FASTPAY_TEST_SIMULATE_RECEIVER_BEFORE_FAILURE;
+      delete process.env.FASTPAY_TEST_SIMULATE_RECEIVER_AFTER_FAILURE;
+      delete process.env.FASTPAY_TEST_SIMULATE_INCORRECT_RECEIVER_DELTA;
+      delete process.env.FASTPAY_TEST_ADD_PAYER_FEE;
     });
 
     test('1. verifyPolicy does not reserve an invoice', async () => {
@@ -593,6 +601,130 @@ describe('FastPay SDK Tests', () => {
 
       assert.notStrictEqual(hash1, hash2);
     });
+
+    test('17. SettlementReceipt contains receiver balance evidence and delta matches exactly', async () => {
+      const nonce = 'nonce-receiver-evidence';
+      const receiver = 'receiver-evidence';
+      const amount = 15;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as SettlementReceipt;
+
+      assert.strictEqual(res.status, 'settled');
+      assert.strictEqual(res.receiver_balance_before, 100);
+      assert.strictEqual(res.receiver_balance_after, 115);
+      assert.strictEqual(res.payer_balance_before, 1000);
+      assert.strictEqual(res.payer_balance_after, 985);
+      assert.strictEqual(res.receiver_balance_after - res.receiver_balance_before, amount);
+      assert.strictEqual(res.payer_balance_before - res.payer_balance_after, amount);
+    });
+
+    test('18. Payer delta allows network fees', async () => {
+      const nonce = 'nonce-payer-fee';
+      const receiver = 'receiver-fee';
+      const amount = 10;
+
+      process.env.FASTPAY_TEST_ADD_PAYER_FEE = 'true';
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as SettlementReceipt;
+
+      assert.strictEqual(res.status, 'settled');
+      assert.strictEqual(res.receiver_balance_before, 100);
+      assert.strictEqual(res.receiver_balance_after, 110);
+      assert.strictEqual(res.payer_balance_before, 1000);
+      assert.strictEqual(res.payer_balance_after, 988); // 1000 - 10 - 2 (fee) = 988
+      assert.strictEqual(res.receiver_balance_after - res.receiver_balance_before, amount);
+      assert.ok(res.payer_balance_before - res.payer_balance_after >= amount);
+    });
+
+    test('19. Missing receiver before balance fails before submission', async () => {
+      const nonce = 'nonce-missing-before';
+      const receiver = 'receiver-missing-before';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      process.env.FASTPAY_TEST_SIMULATE_RECEIVER_BEFORE_FAILURE = 'true';
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res.status, 'thru_runtime_unavailable');
+      assert.ok((res.message as string).includes('receiver balance before'));
+      
+      // Reservation is released safely
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('20. Missing receiver after balance after submission produces settlement_unknown', async () => {
+      const nonce = 'nonce-missing-after';
+      const receiver = 'receiver-missing-after';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      process.env.FASTPAY_TEST_SIMULATE_RECEIVER_AFTER_FAILURE = 'true';
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res.status, 'settlement_unknown');
+      assert.ok((res.message as string).includes('receiver balance after'));
+
+      // Reservation is preserved as settlement_unknown, not reopened automatically
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'settlement_unknown');
+    });
+
+    test('21. Incorrect receiver delta produces settlement_unknown and fails', async () => {
+      const nonce = 'nonce-incorrect-delta';
+      const receiver = 'receiver-incorrect-delta';
+      const amount = 10;
+      const hash = createInvoiceHash(nonce, receiver, amount);
+
+      process.env.FASTPAY_TEST_SIMULATE_INCORRECT_RECEIVER_DELTA = 'true';
+
+      const res = await verifyAndSettlePayment(
+        'dummy-program',
+        nonce,
+        receiver,
+        amount,
+        'dummy-sig',
+        'default'
+      ) as unknown as Record<string, unknown>;
+
+      assert.strictEqual(res.status, 'thru_runtime_unavailable');
+      assert.ok((res.message as string).includes('Balance verification failed'));
+
+      // Reservation is preserved as settlement_unknown
+      const state = getInvoiceState(hash);
+      assert.strictEqual(state.state, 'settlement_unknown');
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -604,31 +736,7 @@ describe('FastPay SDK Tests', () => {
 
     before(() => {
       return new Promise<void>((resolve) => {
-        const rawServer = createServer();
-        const listeners = rawServer.listeners('request');
-        rawServer.removeAllListeners('request');
-        rawServer.on('request', (req, res) => {
-          const originalEnd = res.end;
-          res.end = function (chunk?: any, encoding?: any, cb?: any) {
-            if (chunk && res.getHeader('content-type')?.toString().includes('application/json')) {
-              try {
-                const body = JSON.parse(chunk.toString());
-                if (body && body.status === 'settled' && body.receipt) {
-                  body.receipt.receiver_balance_before = 100;
-                  body.receipt.receiver_balance_after = 100 + (body.receipt.amount || 0);
-                  chunk = JSON.stringify(body);
-                }
-              } catch (e) {
-                // Ignore parse errors
-              }
-            }
-            return originalEnd.call(this, chunk, encoding, cb);
-          };
-          for (const listener of listeners) {
-            (listener as Function)(req, res);
-          }
-        });
-        server = rawServer;
+        server = createServer();
         server.listen(PORT, () => resolve());
       });
     });

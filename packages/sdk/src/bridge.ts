@@ -169,6 +169,7 @@ export function saveInvoiceState(invoiceHash: string, record: InvoiceStateRecord
 }
 
 export function _resetLifecycleCache(): void {
+  mockBalances.clear();
   try {
     if (fs.existsSync(LIFECYCLE_CACHE_PATH)) {
       fs.unlinkSync(LIFECYCLE_CACHE_PATH);
@@ -626,26 +627,52 @@ export async function verifySettlement(
   return cliResult;
 }
 
+const mockBalances = new Map<string, number>();
+
 function getAccountBalance(account: string): Promise<number> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (process.env.FASTPAY_RUN_LIVE_TESTS !== 'true') {
-      if (account.startsWith('taPayer') || account === 'default') {
-        resolve(1000);
-      } else {
-        resolve(100);
+      const isReceiver = !account.startsWith('taPayer') && account !== 'default';
+      
+      if (isReceiver && process.env.FASTPAY_TEST_SIMULATE_RECEIVER_BEFORE_FAILURE === 'true') {
+        if (!mockBalances.has(account + '_after_phase')) {
+          reject(new Error('Simulated balance query failure before'));
+          return;
+        }
       }
+      
+      if (isReceiver && process.env.FASTPAY_TEST_SIMULATE_RECEIVER_AFTER_FAILURE === 'true') {
+        if (mockBalances.has(account + '_after_phase')) {
+          reject(new Error('Simulated balance query failure after'));
+          return;
+        }
+      }
+
+      if (!mockBalances.has(account)) {
+        if (account.startsWith('taPayer') || account === 'default') {
+          mockBalances.set(account, 1000);
+        } else {
+          mockBalances.set(account, 100);
+        }
+      }
+      resolve(mockBalances.get(account)!);
       return;
     }
+
     execFile('thru', ['getbalance', account, '--json'], { timeout: 5000 }, (error, stdout) => {
       if (error) {
-        resolve(0);
+        reject(error);
         return;
       }
       try {
         const data = JSON.parse(stdout);
-        resolve(data.balance?.balance ?? 0);
-      } catch {
-        resolve(0);
+        if (data.balance === undefined || data.balance.balance === undefined) {
+          reject(new Error('Invalid response structure: balance is missing'));
+        } else {
+          resolve(Number(data.balance.balance));
+        }
+      } catch (e) {
+        reject(e);
       }
     });
   });
@@ -667,6 +694,27 @@ function executeThruTransfer(
         resolve({ signature: '', success: false, error: 'Pre-submit connection failed', isTimeoutOrUncertain: false });
         return;
       }
+      
+      // Update mock balances
+      if (!mockBalances.has(src)) {
+        mockBalances.set(src, 1000);
+      }
+      if (!mockBalances.has(dst)) {
+        mockBalances.set(dst, 100);
+      }
+      
+      const srcBal = mockBalances.get(src)!;
+      const dstBal = mockBalances.get(dst)!;
+
+      const fee = process.env.FASTPAY_TEST_ADD_PAYER_FEE === 'true' ? 2 : 0;
+      mockBalances.set(src, srcBal - value - fee);
+
+      const receiverDelta = process.env.FASTPAY_TEST_SIMULATE_INCORRECT_RECEIVER_DELTA === 'true' ? value - 1 : value;
+      mockBalances.set(dst, dstBal + receiverDelta);
+
+      // Set after phase flag
+      mockBalances.set(dst + '_after_phase', 1);
+
       resolve({ signature: 'ts_MockSignature' + '0'.repeat(80), success: true });
       return;
     }
@@ -725,6 +773,8 @@ export interface SettlementReceipt {
   timestamp: number;
   payer_balance_before: number;
   payer_balance_after: number;
+  receiver_balance_before: number;
+  receiver_balance_after: number;
 }
 
 export function createInvoiceHash(nonce: string, receiver: string, amount: string | number): string {
@@ -739,6 +789,8 @@ export function createSettlementReceipt(
   amount: number,
   payerBalanceBefore: number,
   payerBalanceAfter: number,
+  receiverBalanceBefore: number,
+  receiverBalanceAfter: number,
 ): SettlementReceipt {
   return {
     invoice_hash: invoiceHash,
@@ -751,6 +803,8 @@ export function createSettlementReceipt(
     timestamp: Date.now(),
     payer_balance_before: payerBalanceBefore,
     payer_balance_after: payerBalanceAfter,
+    receiver_balance_before: receiverBalanceBefore,
+    receiver_balance_after: receiverBalanceAfter,
   };
 }
 
@@ -788,9 +842,6 @@ export async function verifyAndSettlePayment(
   }
 
   // Lock the invoice to 'settling' right now.
-  // Note: This operation is atomic only within a single Node.js process / event loop
-  // because the state lookup and write use synchronous blocking FS operations without any yielding.
-  // It does not support cross-process or distributed atomicity.
   const newRecord: InvoiceStateRecord = {
     invoice_hash: invoiceHash,
     state: 'settling',
@@ -835,69 +886,151 @@ export async function verifyAndSettlePayment(
     return verifyResult;
   }
 
+  // STEP 1: Query payer balance before
+  let payerBefore: number;
   try {
-    // 4. Fetch balance before
-    const payerBefore = await getAccountBalance(payer);
-
-    // 5. Submit transfer transaction
-    const transferRes = await executeThruTransfer(payer, receiver, amount, timeoutMs);
-    if (!transferRes.success) {
-      if (transferRes.isTimeoutOrUncertain) {
-        // Transition to settlement_unknown
-        const unknownRecord: InvoiceStateRecord = {
-          invoice_hash: invoiceHash,
-          state: 'settlement_unknown',
-          updated_at: Date.now(),
-        };
-        saveInvoiceState(invoiceHash, unknownRecord);
-        return {
-          status: 'settlement_unknown',
-          message: `Settlement status unknown: ${transferRes.error}`,
-        };
-      } else {
-        // Release reservation back to available
-        const availRecord: InvoiceStateRecord = {
-          invoice_hash: invoiceHash,
-          state: 'available',
-          updated_at: Date.now(),
-        };
-        saveInvoiceState(invoiceHash, availRecord);
-        return {
-          status: 'thru_runtime_unavailable',
-          message: `On-chain transfer failed: ${transferRes.error}`,
-        };
-      }
-    }
-
-    // 6. Fetch balance after
-    const payerAfter = await getAccountBalance(payer);
-
-    // 7. Transition to settled
-    const settledRecord: InvoiceStateRecord = {
-      invoice_hash: invoiceHash,
-      state: 'settled',
-      settlement_tx: transferRes.signature,
-      updated_at: Date.now(),
-    };
-    saveInvoiceState(invoiceHash, settledRecord);
-
-    return createSettlementReceipt(
-      invoiceHash,
-      transferRes.signature,
-      payer,
-      receiver,
-      amount,
-      payerBefore,
-      payerAfter,
-    );
+    payerBefore = await getAccountBalance(payer);
   } catch (err: unknown) {
-    // Safety release on any unhandled crash
     const availRecord: InvoiceStateRecord = {
       invoice_hash: invoiceHash,
       state: 'available',
       updated_at: Date.now(),
     };
     saveInvoiceState(invoiceHash, availRecord);
-    throw err;
+    return {
+      status: 'thru_runtime_unavailable',
+      message: `Failed to query payer balance before settlement: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
+
+  // STEP 2: Query receiver balance before
+  let receiverBefore: number;
+  try {
+    receiverBefore = await getAccountBalance(receiver);
+  } catch (err: unknown) {
+    const availRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'available',
+      updated_at: Date.now(),
+    };
+    saveInvoiceState(invoiceHash, availRecord);
+    return {
+      status: 'thru_runtime_unavailable',
+      message: `Failed to query receiver balance before settlement: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  // STEP 3-4: Submit transfer transaction and receive transaction hash
+  const transferRes = await executeThruTransfer(payer, receiver, amount, timeoutMs);
+  if (!transferRes.success) {
+    if (transferRes.isTimeoutOrUncertain) {
+      // Transition to settlement_unknown
+      const unknownRecord: InvoiceStateRecord = {
+        invoice_hash: invoiceHash,
+        state: 'settlement_unknown',
+        updated_at: Date.now(),
+      };
+      saveInvoiceState(invoiceHash, unknownRecord);
+      return {
+        status: 'settlement_unknown',
+        message: `Settlement status unknown: ${transferRes.error}`,
+      };
+    } else {
+      // Release reservation back to available
+      const availRecord: InvoiceStateRecord = {
+        invoice_hash: invoiceHash,
+        state: 'available',
+        updated_at: Date.now(),
+      };
+      saveInvoiceState(invoiceHash, availRecord);
+      return {
+        status: 'thru_runtime_unavailable',
+        message: `On-chain transfer failed: ${transferRes.error}`,
+      };
+    }
+  }
+
+  // STEP 5: Query payer balance again after
+  let payerAfter: number;
+  try {
+    payerAfter = await getAccountBalance(payer);
+  } catch (err: unknown) {
+    const unknownRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'settlement_unknown',
+      updated_at: Date.now(),
+    };
+    saveInvoiceState(invoiceHash, unknownRecord);
+    return {
+      status: 'settlement_unknown',
+      message: `Failed to confirm payer balance after settlement: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  // STEP 6: Query receiver balance again after
+  let receiverAfter: number;
+  try {
+    receiverAfter = await getAccountBalance(receiver);
+  } catch (err: unknown) {
+    const unknownRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'settlement_unknown',
+      updated_at: Date.now(),
+    };
+    saveInvoiceState(invoiceHash, unknownRecord);
+    return {
+      status: 'settlement_unknown',
+      message: `Failed to confirm receiver balance after settlement: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  // STEP 7: Verify settlement (Accounting Rules)
+  const receiverDelta = receiverAfter - receiverBefore;
+  if (receiverDelta !== amount) {
+    const unknownRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'settlement_unknown',
+      updated_at: Date.now(),
+    };
+    saveInvoiceState(invoiceHash, unknownRecord);
+    return {
+      status: 'thru_runtime_unavailable',
+      message: `Balance verification failed: receiver balance increased by ${receiverDelta}, expected exactly ${amount}.`,
+    };
+  }
+
+  const payerDelta = payerBefore - payerAfter;
+  if (payerDelta < amount) {
+    const unknownRecord: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'settlement_unknown',
+      updated_at: Date.now(),
+    };
+    saveInvoiceState(invoiceHash, unknownRecord);
+    return {
+      status: 'thru_runtime_unavailable',
+      message: `Balance verification failed: payer balance decreased by ${payerDelta}, expected at least ${amount}.`,
+    };
+  }
+
+  // STEP 8: Generate SettlementReceipt and transition to settled
+  const settledRecord: InvoiceStateRecord = {
+    invoice_hash: invoiceHash,
+    state: 'settled',
+    settlement_tx: transferRes.signature,
+    updated_at: Date.now(),
+  };
+  saveInvoiceState(invoiceHash, settledRecord);
+
+  return createSettlementReceipt(
+    invoiceHash,
+    transferRes.signature,
+    payer,
+    receiver,
+    amount,
+    payerBefore,
+    payerAfter,
+    receiverBefore,
+    receiverAfter,
+  );
 }
