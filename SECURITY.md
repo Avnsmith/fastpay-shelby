@@ -36,6 +36,16 @@ FastPay does **not** protect against the following issues, which are out of scop
 
 ---
 
+## Secret-Handling Rules
+
+To prevent accidental credentials exposure:
+1. **No Hardcoded Keys**: Never check in private keys, seeds, or mnemonics.
+2. **Environment Isolation**: Always use environment variables (`FASTPAY_PAYER_SEED`) or GitHub Action Secrets for private keys.
+3. **Local Testing Exemption**: Test TLS certificate fixtures (like `key.pem`) used for localhost automated testing are allowed only when documented, and must be explicitly specified in `.gitleaks.toml`.
+4. **History Audits**: Pre-commit hooks and automated CI check runs run `gitleaks` scan on push and pull request.
+
+---
+
 ## Responsible Disclosure
 
 If you discover a security vulnerability, please report it privately. Do not open public GitHub issues. Submit reports to `security@fastpay-preview.internal`.

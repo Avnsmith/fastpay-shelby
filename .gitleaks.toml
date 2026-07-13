@@ -1,0 +1,8 @@
+# Gitleaks configuration file
+# Documented narrow allowlist for test fixtures used in local HTTPS tests.
+
+[allowlist]
+description = "Allow test key fixtures used in local test suites"
+paths = [
+    '''packages/sdk/tests/fixtures/key\.pem'''
+]

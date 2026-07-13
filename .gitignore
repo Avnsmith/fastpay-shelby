@@ -10,7 +10,20 @@ programs/**/build/
 
 # Local configuration & environment
 .env
-.env.local
+.env.*
+!.env.example
+
+# Credentials & secrets hardening
+*.seed
+*.mnemonic
+*.keystore
+*.wallet
+*.secret
+*.private
+.thru/
+**/.thru/
+credentials/
+secrets/
 
 # Temporary development artifacts
 *.zip
