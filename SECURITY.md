@@ -1,16 +1,15 @@
 # Security Policy — FastPay
 
-## Release Status: FastPay v1.0.0-rc.1
+## Release Status: FastPay v1.0.0
 
 > [!WARNING]
-> FastPay is a Release Candidate and is **not production-ready**.
 > FastPay remains limited to the documented native THRU settlement model and process-local settlement lifecycle protections.
 
 ---
 
 ## Verified Security Controls
 
-FastPay v1.0.0-rc.1 implements the following security controls at the software layer:
+FastPay v1.0.0 implements the following security controls at the software layer:
 
 1. **Local Ed25519 Signature Verification**: Senders must sign invoice challenges using an RFC 8032 compliant Ed25519 keypair. The SDK/Proxy/MCP layers verify this signature locally before executing any settlement.
 2. **Canonical Signing Payload**: The signature binds the parameters (`agent_id`, `amount`, `expires_at`, `nonce`, `program`, `public_key`, `receiver`, and `resource`) in alphabetical sorted order to prevent tampering.

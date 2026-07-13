@@ -1,5 +1,33 @@
 # FastPay — Release Notes
 
+## v1.0.0 — 2026-07-13
+
+FastPay v1.0.0 is the first stable release of the approved FastPay payment infrastructure. Stable means the public v1 SDK APIs and the structural contract of `SettlementReceipt` are completely frozen.
+
+### What is Included
+
+- **Client SDK**: Core APIs including `parseInvoice`, `serializeReceipt`, and `requestWithPay` for HTTP 402 integration.
+- **Wallet helpers**: Keypair generation,Alphabetical sorted JSON signing payload generation, and Ed25519 verification.
+- **Runtime Bridge**: Serves as the single coordinator for preflight environment validations, balance checks, transaction executions, and receipt outputs.
+- **HTTP Proxy and MCP Adapters**: Proxy and MCP servers that acts as thin adapters routing verification directly to the Runtime Bridge.
+
+### Differences from RC
+
+- Stable promotion of version configuration across all workspaces and manifest registries.
+- APIs are frozen.
+
+### Known Limitations
+
+- **Native THRU-only**: Settle payments strictly using native THRU token.
+- **Process-Local Lifecycle**: Locks and nonce caches are file-based and process-local, not distributed.
+- **Not Production-Ready**: Key management and infrastructure security remain deployment operator responsibilities.
+
+### Security Model
+
+- Local Ed25519 signature checks, expiration validation, already-settled state gates, and dynamic HTTPS verification with zero global TLS bypasses.
+
+---
+
 ## v1.0.0-rc.1 — 2026-07-12
 
 > [!WARNING]

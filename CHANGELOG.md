@@ -2,7 +2,22 @@
 
 All notable changes are documented in this file.
 
-**FastPay is a Release Candidate. It is not production-ready.**
+**FastPay v1.0.0 is stable. The APIs are frozen, but it remains process-local.**
+
+---
+
+## [1.0.0] — 2026-07-13
+
+### Added
+
+- **API Stability**: Frozen public SDK index, types, and the structural contract of `SettlementReceipt`.
+- **Local Ed25519 Receipt Verification**: Strict default signature verification gates.
+- **Secure Transport Selection**: Enforced standard HTTP/HTTPS client dynamic selection with strict TLS check.
+- **HTTP 402 Flow**: Intercepts unauthenticated resource requests with challenge invoice maps.
+- **MCP Stdio Server Flow**: Integrates paid tool executions with JSON-RPC stdio bindings.
+- **Runtime Bridge Settlement**: Promoted Runtime Bridge as single owner of native THRU transactions execution and payer/receiver post-settlement balance audits.
+- **Invoice Lifecycle Machine**: Integrated process-local locks (`available`, `settling`, `settled`, `settlement_unknown`) to prevent double-settlement.
+- **Opt-In Live GHA Verification**: Manually triggered workflow for live staging validations.
 
 ---
 

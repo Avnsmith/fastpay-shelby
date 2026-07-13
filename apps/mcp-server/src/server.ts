@@ -10,7 +10,7 @@ import {
   SignatureData,
   isValidPublicKeyHex,
   isValidSignatureHex,
-  InvoiceChallenge
+  InvoiceChallenge,
 } from '@fastpay/sdk';
 
 // ---------------------------------------------------------------------------
@@ -138,7 +138,7 @@ export class McpServer {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: {},
-            serverInfo: { name: 'fastpay-mcp-server', version: '1.0.0-rc.1' },
+            serverInfo: { name: 'fastpay-mcp-server', version: '1.0.0' },
           },
           id: id!,
         };
@@ -393,7 +393,7 @@ export class McpServer {
         signatureData.publicKey,
         signatureData.signature,
         signatureData.invoiceSnapshot,
-        signatureData.agentId
+        signatureData.agentId,
       );
       if (!valid) {
         return errorResult(id, 'invalid_signature', 'Receipt signature verification failed.');
@@ -402,13 +402,23 @@ export class McpServer {
 
     try {
       // 5. Run policy verification without mutating settlement state
-      const policyRes = await verifyPolicy(policyProgramId, agentId, maxSpend, timeoutMs, signatureData ?? undefined);
+      const policyRes = await verifyPolicy(
+        policyProgramId,
+        agentId,
+        maxSpend,
+        timeoutMs,
+        signatureData ?? undefined,
+      );
       if (
         policyRes.status !== 'verified_by_thru_program' &&
         policyRes.status !== 'development_unsigned_receipt_accepted'
       ) {
         if (policyRes.status === 'program_rejected') {
-          return errorResult(id, 'program_rejected', `Policy program execution reverted with code: ${policyRes.userError}`);
+          return errorResult(
+            id,
+            'program_rejected',
+            `Policy program execution reverted with code: ${policyRes.userError}`,
+          );
         }
         if (policyRes.status === 'invalid_signature') {
           return errorResult(id, 'invalid_signature', policyRes.message);
@@ -441,7 +451,11 @@ export class McpServer {
         settleRes.status !== 'development_unsigned_receipt_accepted'
       ) {
         if (settleRes.status === 'program_rejected') {
-          return errorResult(id, 'program_rejected', `Settlement program execution reverted with code: ${settleRes.userError}`);
+          return errorResult(
+            id,
+            'program_rejected',
+            `Settlement program execution reverted with code: ${settleRes.userError}`,
+          );
         }
         if (settleRes.status === 'invalid_signature') {
           return errorResult(id, 'invalid_signature', settleRes.message);
@@ -661,7 +675,13 @@ export class McpServer {
     let invoiceSnapshot = lookupMcpChallenge(nonce);
 
     if (!invoiceSnapshot) {
-      if (receipt.expires_at && receipt.amount && receipt.receiver && receipt.resource && receipt.program) {
+      if (
+        receipt.expires_at &&
+        receipt.amount &&
+        receipt.receiver &&
+        receipt.resource &&
+        receipt.program
+      ) {
         invoiceSnapshot = {
           error: 'payment_required',
           status: 402,
@@ -675,7 +695,9 @@ export class McpServer {
           resource: String(receipt.resource),
         };
       } else {
-        return new Error('Unknown invoice nonce. Request a new payment challenge via fastpay_prepare_payment.');
+        return new Error(
+          'Unknown invoice nonce. Request a new payment challenge via fastpay_prepare_payment.',
+        );
       }
     }
 

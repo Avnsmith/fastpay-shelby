@@ -1,11 +1,15 @@
 # FastPay
 
+[![Version](https://img.shields.io/github/v/release/Avnsmith/fastpay-shelby?label=stable)](https://github.com/Avnsmith/fastpay-shelby/releases)
+[![FastPay CI](https://github.com/Avnsmith/fastpay-shelby/actions/workflows/ci.yml/badge.svg)](https://github.com/Avnsmith/fastpay-shelby/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 FastPay is a payment infrastructure enabling AI Agents to pay per API call or per Model Context Protocol (MCP) Tool invocation on the Thru Network.
 
-## Release Status: FastPay v1.0.0-rc.1
+## Release Status: FastPay v1.0.0
 
 > [!WARNING]
-> This is a Release Candidate and is **not production-ready**.
+> FastPay v1.0.0 is a Stable Release Candidate designation.
 > FastPay remains limited to the documented native THRU settlement model and process-local settlement lifecycle protections.
 
 ---

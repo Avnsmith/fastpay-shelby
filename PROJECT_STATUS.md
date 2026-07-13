@@ -1,11 +1,10 @@
 # FastPay — Project Status
 
-**Version**: `1.0.0-rc.1`
-**Date**: 2026-07-12
-**Status**: Release Candidate (Hardening)
+**Version**: `1.0.0`
+**Date**: 2026-07-13
+**Status**: Stable Release
 
 > [!WARNING]
-> FastPay is a Release Candidate. It is **not production-ready**.
 > FastPay remains limited to the documented native THRU settlement model and process-local settlement lifecycle protections.
 
 ---
@@ -16,7 +15,8 @@
 - **v0.2 Wallet Integration**: **Completed** (Ed25519 key generation, receipt payload signing, and local signature validation).
 - **v0.3A Settlement Architecture**: **Completed** (Architecture design, transaction flow mapping, and gap analysis).
 - **v0.3B Real Settlement**: **Completed & Live-Verified** (Centralized Runtime Bridge, payer and receiver balance evidence checks, process-local replay protection, and HTTPS client transport).
-- **v1.0.0-rc.1 (Current)**: **Release Candidate** (Hardening, version synchronization, documentation alignment, and opt-in live test workflow).
+- **v1.0.0-rc.1**: **Release Candidate** (Hardening, version synchronization, documentation alignment, and opt-in live test workflow).
+- **v1.0.0 (Current)**: **Stable Release** (Frozen APIs, verified native THRU settlement, and automated offline/live verification separation).
 - **Production Release**: **Incomplete** (Requires distributed locking, direct RPC/gRPC node integration, external security audits, and production key management).
 
 ---

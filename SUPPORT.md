@@ -1,6 +1,6 @@
 # Support — FastPay
 
-## Release Status: FastPay v1.0.0-rc.1
+## Release Status: FastPay v1.0.0
 
 This document explains how to perform developer verification and execute demonstrations for FastPay.
 

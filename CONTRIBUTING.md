@@ -1,6 +1,6 @@
 # Contributing to FastPay
 
-## Release Status: FastPay v1.0.0-rc.1
+## Release Status: FastPay v1.0.0
 
 This document outlines the rules, guidelines, and onboarding steps for contributing to the FastPay project.
 

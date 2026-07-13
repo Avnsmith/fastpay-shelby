@@ -1,6 +1,6 @@
 # FastPay — Build History
 
-## Release Status: FastPay v1.0.0-rc.1
+## Release Status: FastPay v1.0.0
 
 ---
 

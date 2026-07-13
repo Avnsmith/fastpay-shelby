@@ -1,8 +1,8 @@
 # FastPay — Architecture Overview
 
-## Release Status: FastPay v1.0.0-rc.1
+## Release Status: FastPay v1.0.0
 
-FastPay is a Release Candidate and is not production-ready.
+FastPay v1.0.0 is stable. The APIs are frozen, but it remains process-local.
 
 ---
 
