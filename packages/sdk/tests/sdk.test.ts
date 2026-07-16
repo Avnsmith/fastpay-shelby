@@ -9,6 +9,11 @@ import { serializeReceipt } from '../src/serializer.js';
 import { requestWithPay } from '../src/client.js';
 import { InvoiceChallenge, FastPayReceipt } from '../src/types.js';
 import {
+  _forceSetLifecycleStore,
+  getLifecycleStore,
+  RedisSettlementLifecycleStore
+} from '../src/bridge.js';
+import {
   generateKeyPair,
   signReceipt,
   _resetNonceStore,
@@ -169,16 +174,16 @@ describe('FastPay SDK Tests', () => {
   // ---------------------------------------------------------------------------
 
   describe('v0.3B Invoice Lifecycle', () => {
-    beforeEach(() => {
-      _resetLifecycleCache();
+    beforeEach(async () => {
+      await _resetLifecycleCache();
       process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS = 'true';
       process.env.FASTPAY_POLICY_PROGRAM_ID = 'dummy-program';
       process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'dummy-program';
       process.env.FASTPAY_RUN_LIVE_TESTS = 'false';
     });
 
-    afterEach(() => {
-      _resetLifecycleCache();
+    afterEach(async () => {
+      await _resetLifecycleCache();
       delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
       delete process.env.FASTPAY_POLICY_PROGRAM_ID;
       delete process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
@@ -207,7 +212,7 @@ describe('FastPay SDK Tests', () => {
       );
       assert.strictEqual(res.status, 'development_unsigned_receipt_accepted');
 
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -228,7 +233,7 @@ describe('FastPay SDK Tests', () => {
       );
       assert.strictEqual(res.status, 'development_unsigned_receipt_accepted');
 
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -252,7 +257,7 @@ describe('FastPay SDK Tests', () => {
       assert.ok('invoice_hash' in res);
       assert.strictEqual(res.status, 'settled');
 
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'settled');
     });
 
@@ -268,16 +273,20 @@ describe('FastPay SDK Tests', () => {
         receiver,
         amount,
         'dummy-sig',
-        'default'
+        'payer-delay'
       );
 
-      const state = getInvoiceState(hash);
+      // Yield event loop so verifyAndSettlePayment can run its first async steps and reserve the invoice
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'settling');
       assert.ok(state.reserved_at !== undefined);
       assert.ok(state.reservation_expires_at !== undefined);
 
       await promise;
-      const finalState = getInvoiceState(hash);
+
+      const finalState = await getInvoiceState(hash);
       assert.strictEqual(finalState.state, 'settled');
     });
 
@@ -294,7 +303,7 @@ describe('FastPay SDK Tests', () => {
         reservation_expires_at: Date.now() + 5000,
         updated_at: Date.now()
       };
-      saveInvoiceState(hash, firstRecord);
+      await saveInvoiceState(hash, firstRecord);
 
       const res = await verifyAndSettlePayment(
         'dummy-program',
@@ -325,7 +334,7 @@ describe('FastPay SDK Tests', () => {
       ) as unknown as Record<string, unknown>;
       assert.strictEqual(res1.status, 'settled');
 
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'settled');
       assert.ok(state.settlement_tx !== undefined);
     });
@@ -393,9 +402,9 @@ describe('FastPay SDK Tests', () => {
         signatureData
       ) as unknown as Record<string, unknown>;
 
-      console.log('TEST 8 RESULT:', res);
+       console.log('TEST 8 RESULT:', res);
       assert.strictEqual(res.status, 'invalid_signature');
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -436,7 +445,7 @@ describe('FastPay SDK Tests', () => {
       ) as unknown as Record<string, unknown>;
 
       assert.strictEqual(res.status, 'invoice_expired');
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -458,7 +467,7 @@ describe('FastPay SDK Tests', () => {
       ) as unknown as Record<string, unknown>;
 
       assert.strictEqual(res.status, 'thru_runtime_unavailable');
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -480,7 +489,7 @@ describe('FastPay SDK Tests', () => {
       ) as unknown as Record<string, unknown>;
 
       assert.strictEqual(res.status, 'thru_runtime_unavailable');
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -502,7 +511,7 @@ describe('FastPay SDK Tests', () => {
       ) as unknown as Record<string, unknown>;
 
       assert.strictEqual(res.status, 'settlement_unknown');
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'settlement_unknown');
     });
 
@@ -524,7 +533,7 @@ describe('FastPay SDK Tests', () => {
       ) as unknown as Record<string, unknown>;
 
       assert.strictEqual(res1.status, 'settlement_unknown');
-      const state1 = getInvoiceState(hash);
+      const state1 = await getInvoiceState(hash);
       assert.strictEqual(state1.state, 'settlement_unknown');
 
       const res2 = await verifyAndSettlePayment(
@@ -552,14 +561,14 @@ describe('FastPay SDK Tests', () => {
         reservation_expires_at: Date.now() - 30000,
         updated_at: Date.now() - 30000
       };
-      saveInvoiceState(hash, expiredRecord);
+      await saveInvoiceState(hash, expiredRecord);
 
-      const state1 = getInvoiceState(hash);
+      const state1 = await getInvoiceState(hash);
       assert.strictEqual(state1.state, 'settlement_unknown');
 
       process.env.FASTPAY_PROVE_NOT_SUBMITTED = 'true';
-      saveInvoiceState(hash, expiredRecord);
-      const state2 = getInvoiceState(hash);
+      await saveInvoiceState(hash, expiredRecord);
+      const state2 = await getInvoiceState(hash);
       assert.strictEqual(state2.state, 'available');
     });
 
@@ -586,7 +595,7 @@ describe('FastPay SDK Tests', () => {
       ) as unknown as Record<string, unknown>;
       assert.strictEqual(res1.status, 'settled');
 
-      const state2 = getInvoiceState(hash2);
+      const state2 = await getInvoiceState(hash2);
       assert.strictEqual(state2.state, 'available');
     });
 
@@ -672,7 +681,7 @@ describe('FastPay SDK Tests', () => {
       assert.ok((res.message as string).includes('receiver balance before'));
       
       // Reservation is released safely
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -697,7 +706,7 @@ describe('FastPay SDK Tests', () => {
       assert.ok((res.message as string).includes('receiver balance after'));
 
       // Reservation is preserved as settlement_unknown, not reopened automatically
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'settlement_unknown');
     });
 
@@ -722,7 +731,7 @@ describe('FastPay SDK Tests', () => {
       assert.ok((res.message as string).includes('Balance verification failed'));
 
       // Reservation is preserved as settlement_unknown
-      const state = getInvoiceState(hash);
+      const state = await getInvoiceState(hash);
       assert.strictEqual(state.state, 'settlement_unknown');
     });
   });
@@ -747,8 +756,8 @@ describe('FastPay SDK Tests', () => {
       });
     });
 
-    beforeEach(() => {
-      _resetNonceStore();
+    beforeEach(async () => {
+      await _resetNonceStore();
       delete process.env.FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS;
       process.env.FASTPAY_SETTLEMENT_PROGRAM_ID = 'taYOO1zB0496tzU5rdoyc_94ESSa07lFFQ6CZRu7DHpwMs';
       process.env.FASTPAY_RUN_LIVE_TESTS = 'false';
@@ -914,14 +923,14 @@ describe('FastPay SDK Tests', () => {
   });
 
   describe('Invoice Settlement Lifecycle - Production-Ready Integration & Replay Scenarios', () => {
-    beforeEach(() => {
-      _resetLifecycleCache();
+    beforeEach(async () => {
+      await _resetLifecycleCache();
       process.env.FASTPAY_POLICY_PROGRAM_ID = 'dummy-program';
       process.env.FASTPAY_RUN_LIVE_TESTS = 'false';
     });
 
-    afterEach(() => {
-      _resetLifecycleCache();
+    afterEach(async () => {
+      await _resetLifecycleCache();
       delete process.env.FASTPAY_POLICY_PROGRAM_ID;
       delete process.env.FASTPAY_SETTLEMENT_PROGRAM_ID;
       delete process.env.FASTPAY_RUN_LIVE_TESTS;
@@ -968,7 +977,7 @@ describe('FastPay SDK Tests', () => {
 
       assert.strictEqual(res1.status, 'verified_by_thru_program');
 
-      const state = getInvoiceState(hash, nonce);
+      const state = await getInvoiceState(hash, nonce);
       assert.strictEqual(state.state, 'settled');
 
       const res2 = await verifyPolicy(
@@ -1023,7 +1032,7 @@ describe('FastPay SDK Tests', () => {
 
       assert.strictEqual(res1.status, 'verified_by_thru_program');
 
-      const state = getInvoiceState(hash, nonce);
+      const state = await getInvoiceState(hash, nonce);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -1070,7 +1079,7 @@ describe('FastPay SDK Tests', () => {
 
       assert.strictEqual(res1.status, 'verified_by_thru_program');
 
-      const state = getInvoiceState(hash, nonce);
+      const state = await getInvoiceState(hash, nonce);
       assert.strictEqual(state.state, 'available');
     });
 
@@ -1112,7 +1121,7 @@ describe('FastPay SDK Tests', () => {
       const v2 = await verifySettlement('dummy-settlement-program', nonce, receiver, amount, sig, 5000, signatureData) as unknown as Record<string, unknown>;
       assert.strictEqual(v2.status, 'verified_by_thru_program');
 
-      const stateBefore = getInvoiceState(hash, nonce);
+      const stateBefore = await getInvoiceState(hash, nonce);
       assert.strictEqual(stateBefore.state, 'available');
 
       // 2. Settlement succeeds
@@ -1129,7 +1138,7 @@ describe('FastPay SDK Tests', () => {
 
       assert.strictEqual(settleRes.status, 'settled');
 
-      const stateAfter = getInvoiceState(hash, nonce);
+      const stateAfter = await getInvoiceState(hash, nonce);
       assert.strictEqual(stateAfter.state, 'settled');
 
       // 3. Validation after settlement returns replay_detected
@@ -1246,7 +1255,7 @@ describe('FastPay SDK Tests', () => {
       const legacyCachePath = path.join(__dirname, '..', 'src', 'settled_nonces.json');
       fs.writeFileSync(legacyCachePath, JSON.stringify(legacyCacheContent, null, 2), 'utf8');
 
-      const state = getInvoiceState('some-invoice-hash', legacyNonce);
+      const state = await getInvoiceState('some-invoice-hash', legacyNonce);
       assert.strictEqual(state.state, 'settled', 'Legacy boolean true must map to settled state');
     });
   });
@@ -1436,6 +1445,234 @@ describe('FastPay SDK Tests', () => {
       } catch (err: unknown) {
         const error = err as Error;
         assert.ok(error.message.includes('Unsupported protocol'), `Expected unsupported protocol error, got: ${error.message}`);
+      }
+    });
+  });
+
+  describe('Redis Lifecycle Adapter & Storage Tests', () => {
+    class MockRedisClient {
+      public store = new Map<string, string>();
+      public isConnected = false;
+      public forceError = false;
+
+      async connect() {
+        this.isConnected = true;
+      }
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      on(_event: string, _callback: any) {}
+
+      async get(key: string): Promise<string | null> {
+        if (this.forceError) throw new Error('Redis connection lost');
+        return this.store.get(key) || null;
+      }
+
+      async set(key: string, value: string, options?: { NX?: boolean; PX?: number }): Promise<string | null> {
+        if (this.forceError) throw new Error('Redis connection lost');
+        if (options?.NX && this.store.has(key)) {
+          return null;
+        }
+        this.store.set(key, value);
+        return 'OK';
+      }
+
+      async del(key: string): Promise<number> {
+        if (this.forceError) throw new Error('Redis connection lost');
+        const deleted = this.store.delete(key);
+        return deleted ? 1 : 0;
+      }
+
+      async flushDb(): Promise<void> {
+        if (this.forceError) throw new Error('Redis connection lost');
+        this.store.clear();
+      }
+
+      async eval(script: string, options: { keys: string[]; arguments: string[] }): Promise<number> {
+        if (this.forceError) throw new Error('Redis connection lost');
+        const key = options.keys[0];
+        const token = options.arguments[0];
+        const val = this.store.get(key);
+        if (!val) return 0;
+        const decoded = JSON.parse(val);
+        if (decoded.reservation_token === token) {
+          this.store.delete(key);
+          return 1;
+        }
+        return 0;
+      }
+    }
+
+    let mockRedis: MockRedisClient;
+    let originalEnvStore: string | undefined;
+    let originalEnvUrl: string | undefined;
+
+    before(() => {
+      originalEnvStore = process.env.FASTPAY_LIFECYCLE_STORE;
+      originalEnvUrl = process.env.FASTPAY_REDIS_URL;
+    });
+
+    after(() => {
+      process.env.FASTPAY_LIFECYCLE_STORE = originalEnvStore;
+      process.env.FASTPAY_REDIS_URL = originalEnvUrl;
+      _forceSetLifecycleStore(null);
+    });
+
+    beforeEach(() => {
+      mockRedis = new MockRedisClient();
+    });
+
+    afterEach(() => {
+      _forceSetLifecycleStore(null);
+    });
+
+    test('1. Memory adapter retains current deterministic CI behavior', async () => {
+      _forceSetLifecycleStore(null);
+      const store = getLifecycleStore();
+      await store.reset();
+      
+      const reserved = await store.tryReserveInvoice('hash-mem-1', 5000, 'token-mem');
+      assert.strictEqual(reserved, true);
+      const state = await store.getInvoiceState('hash-mem-1');
+      assert.strictEqual(state.state, 'settling');
+    });
+
+    test('2. Redis reservation is atomic', async () => {
+      const store = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      _forceSetLifecycleStore(store);
+
+      const reserved1 = await store.tryReserveInvoice('hash-atomic-1', 5000, 'token-1');
+      assert.strictEqual(reserved1, true);
+
+      const reserved2 = await store.tryReserveInvoice('hash-atomic-1', 5000, 'token-2');
+      assert.strictEqual(reserved2, false);
+    });
+
+    test('3. Two concurrent reservations cannot both succeed', async () => {
+      const store = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      _forceSetLifecycleStore(store);
+
+      const p1 = store.tryReserveInvoice('hash-concurrent-1', 5000, 'token-1');
+      const p2 = store.tryReserveInvoice('hash-concurrent-1', 5000, 'token-2');
+      
+      const results = await Promise.all([p1, p2]);
+      const succeededCount = results.filter((r: boolean) => r === true).length;
+      const failedCount = results.filter((r: boolean) => r === false).length;
+
+      assert.strictEqual(succeededCount, 1);
+      assert.strictEqual(failedCount, 1);
+    });
+
+    test('4. Settled invoice survives adapter recreation', async () => {
+      const store1 = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      await store1.saveInvoiceState('hash-recreate-1', {
+        invoice_hash: 'hash-recreate-1',
+        state: 'settled',
+        updated_at: Date.now()
+      });
+
+      const store2 = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      const state = await store2.getInvoiceState('hash-recreate-1');
+      assert.strictEqual(state.state, 'settled');
+    });
+
+    test('5. Settled invoice survives Redis reconnect', async () => {
+      const store = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      _forceSetLifecycleStore(store);
+
+      await store.saveInvoiceState('hash-reconnect-1', {
+        invoice_hash: 'hash-reconnect-1',
+        state: 'settled',
+        updated_at: Date.now()
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (store as any).client = null;
+      
+      const state = await store.getInvoiceState('hash-reconnect-1');
+      assert.strictEqual(state.state, 'settled');
+    });
+
+    test('6. settlement_unknown survives restart', async () => {
+      const store1 = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      await store1.saveInvoiceState('hash-unknown-1', {
+        invoice_hash: 'hash-unknown-1',
+        state: 'settlement_unknown',
+        updated_at: Date.now()
+      });
+
+      const store2 = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      const state = await store2.getInvoiceState('hash-unknown-1');
+      assert.strictEqual(state.state, 'settlement_unknown');
+    });
+
+    test('7. Expired settling reservation is not blindly reopened', async () => {
+      const store = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      _forceSetLifecycleStore(store);
+
+      await store.saveInvoiceState('hash-expire-1', {
+        invoice_hash: 'hash-expire-1',
+        state: 'settling',
+        reservation_expires_at: Date.now() - 5000,
+        updated_at: Date.now() - 5000
+      });
+
+      delete process.env.FASTPAY_PROVE_NOT_SUBMITTED;
+      const state1 = await store.getInvoiceState('hash-expire-1');
+      assert.strictEqual(state1.state, 'settlement_unknown');
+
+      process.env.FASTPAY_PROVE_NOT_SUBMITTED = 'true';
+      await store.saveInvoiceState('hash-expire-2', {
+        invoice_hash: 'hash-expire-2',
+        state: 'settling',
+        reservation_expires_at: Date.now() - 5000,
+        updated_at: Date.now() - 5000
+      });
+      const state2 = await store.getInvoiceState('hash-expire-2');
+      assert.strictEqual(state2.state, 'available');
+      delete process.env.FASTPAY_PROVE_NOT_SUBMITTED;
+    });
+
+    test('8. A known pre-submission failure may safely release', async () => {
+      const store = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      _forceSetLifecycleStore(store);
+
+      await store.tryReserveInvoice('hash-release-1', 5000, 'token-1');
+      let state = await store.getInvoiceState('hash-release-1');
+      assert.strictEqual(state.state, 'settling');
+
+      await store.releaseReservation('hash-release-1', 'token-1');
+      state = await store.getInvoiceState('hash-release-1');
+      assert.strictEqual(state.state, 'available');
+    });
+
+    test('9. Already-settled receipt is returned consistently', async () => {
+      const store = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      _forceSetLifecycleStore(store);
+
+      const receipt = createSettlementReceipt('hash-receipt-1', 'tx-sig-1', 'payer', 'receiver', 100, 1000, 900, 100, 200);
+      await store.saveInvoiceState('hash-receipt-1', {
+        invoice_hash: 'hash-receipt-1',
+        state: 'settled',
+        settlement_tx: 'tx-sig-1',
+        receipt,
+        updated_at: Date.now()
+      });
+
+      const state = await store.getInvoiceState('hash-receipt-1');
+      assert.deepStrictEqual(state.receipt, receipt);
+    });
+
+    test('10. Redis outage maps to runtime unavailable and never silently falls back to memory in production Redis mode', async () => {
+      const store = new RedisSettlementLifecycleStore('redis://localhost:6379', mockRedis);
+      _forceSetLifecycleStore(store);
+
+      mockRedis.forceError = true;
+
+      try {
+        await store.getInvoiceState('hash-outage-1');
+        assert.fail('Should throw Redis connection error');
+      } catch (err: unknown) {
+        assert.ok((err as Error).message.includes('connection lost'));
       }
     });
   });

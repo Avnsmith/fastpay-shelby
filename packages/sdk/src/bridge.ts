@@ -2,6 +2,7 @@ import { execFile } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { createClient } from 'redis';
 import type { InvoiceChallenge } from './types.js';
 import {
   isValidPublicKeyHex,
@@ -84,10 +85,359 @@ export interface InvoiceStateRecord {
   reserved_at?: number;
   reservation_expires_at?: number;
   settlement_tx?: string;
+  receipt?: SettlementReceipt;
+  reservation_token?: string;
   updated_at: number;
 }
 
-const LIFECYCLE_CACHE_PATH = path.join(__dirname, 'settled_nonces.json');
+export interface SettlementLifecycleStore {
+  getInvoiceState(invoiceHash: string, nonce?: string): Promise<InvoiceStateRecord>;
+  tryReserveInvoice(invoiceHash: string, ttlMs: number, token: string): Promise<boolean>;
+  saveInvoiceState(invoiceHash: string, record: InvoiceStateRecord): Promise<void>;
+  releaseReservation(invoiceHash: string, token: string): Promise<boolean>;
+  reset(): Promise<void>;
+  close(): Promise<void>;
+}
+
+class MemorySettlementLifecycleStore implements SettlementLifecycleStore {
+  private getCachePath(): string {
+    return path.join(__dirname, 'settled_nonces.json');
+  }
+
+  private readCacheSync(): Record<string, boolean | InvoiceStateRecord> {
+    try {
+      const cachePath = this.getCachePath();
+      if (fs.existsSync(cachePath)) {
+        return JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      }
+    } catch {
+      // Ignore read errors
+    }
+    return {};
+  }
+
+  private writeCacheSync(data: Record<string, boolean | InvoiceStateRecord>): void {
+    try {
+      fs.writeFileSync(this.getCachePath(), JSON.stringify(data, null, 2), 'utf8');
+    } catch {
+      // Ignore write errors
+    }
+  }
+
+  async getInvoiceState(invoiceHash: string, nonce?: string): Promise<InvoiceStateRecord> {
+    const cache = this.readCacheSync();
+    let rawRecord = cache[invoiceHash];
+    if (rawRecord === undefined && nonce) {
+      rawRecord = cache[nonce];
+    }
+
+    if (rawRecord === undefined) {
+      return {
+        invoice_hash: invoiceHash,
+        state: 'available',
+        updated_at: Date.now(),
+      };
+    }
+
+    if (rawRecord === true) {
+      return {
+        invoice_hash: invoiceHash,
+        state: 'settled',
+        updated_at: Date.now(),
+      };
+    }
+
+    const record = rawRecord as InvoiceStateRecord;
+
+    // Check TTL for settling reservations
+    if (record.state === 'settling' && record.reservation_expires_at) {
+      if (Date.now() > record.reservation_expires_at) {
+        const provenNotSubmitted = process.env.FASTPAY_PROVE_NOT_SUBMITTED === 'true';
+        if (provenNotSubmitted) {
+          record.state = 'available';
+          delete record.reserved_at;
+          delete record.reservation_expires_at;
+          delete record.reservation_token;
+        } else {
+          record.state = 'settlement_unknown';
+        }
+        record.updated_at = Date.now();
+        cache[invoiceHash] = record;
+        this.writeCacheSync(cache);
+      }
+    }
+
+    return record;
+  }
+
+  async tryReserveInvoice(invoiceHash: string, ttlMs: number, token: string): Promise<boolean> {
+    const cache = this.readCacheSync();
+    const rawRecord = cache[invoiceHash];
+    if (rawRecord !== undefined) {
+      if (rawRecord === true) return false;
+      const record = rawRecord as InvoiceStateRecord;
+      if (record.state === 'settled' || record.state === 'settlement_unknown') return false;
+      if (record.state === 'settling' && record.reservation_expires_at && Date.now() <= record.reservation_expires_at) {
+        return false;
+      }
+    }
+    const record: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'settling',
+      reserved_at: Date.now(),
+      reservation_expires_at: Date.now() + ttlMs,
+      reservation_token: token,
+      updated_at: Date.now(),
+    };
+    cache[invoiceHash] = record;
+    this.writeCacheSync(cache);
+    return true;
+  }
+
+  async saveInvoiceState(invoiceHash: string, record: InvoiceStateRecord): Promise<void> {
+    const cache = this.readCacheSync();
+    cache[invoiceHash] = record;
+    this.writeCacheSync(cache);
+  }
+
+  async releaseReservation(invoiceHash: string, token: string): Promise<boolean> {
+    const cache = this.readCacheSync();
+    const rawRecord = cache[invoiceHash];
+    if (rawRecord !== undefined && rawRecord !== true) {
+      const record = rawRecord as InvoiceStateRecord;
+      if (record.state === 'settling') {
+        if (record.reservation_token === token) {
+          record.state = 'available';
+          delete record.reserved_at;
+          delete record.reservation_expires_at;
+          delete record.reservation_token;
+          record.updated_at = Date.now();
+          cache[invoiceHash] = record;
+          this.writeCacheSync(cache);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  async reset(): Promise<void> {
+    try {
+      const cachePath = this.getCachePath();
+      if (fs.existsSync(cachePath)) {
+        fs.unlinkSync(cachePath);
+      }
+    } catch {
+      // Ignore errors
+    }
+  }
+
+  async close(): Promise<void> {
+    // No-op
+  }
+}
+
+export class RedisSettlementLifecycleStore implements SettlementLifecycleStore {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private client: any = null;
+  private url: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private injectedClient: any = null;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  constructor(url: string, injectedClient?: any) {
+    this.url = url;
+    if (injectedClient) {
+      this.client = injectedClient;
+      this.injectedClient = injectedClient;
+    }
+  }
+
+  private getKey(invoiceHash: string): string {
+    return `fastpay:settlement:${invoiceHash}`;
+  }
+
+  private async getClient() {
+    if (!this.client) {
+      if (this.injectedClient) {
+        this.client = this.injectedClient;
+      } else {
+        this.client = createClient({
+          url: this.url,
+          socket: {
+            reconnectStrategy: (retries) => {
+              if (retries > 2) {
+                return new Error('Redis connection failed after 2 retries');
+              }
+              return Math.min(retries * 50, 200);
+            }
+          }
+        });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        this.client.on('error', (err: any) => {
+          console.error('[FastPay Redis] Client Error:', err);
+        });
+        await this.client.connect();
+      }
+    }
+    return this.client;
+  }
+
+  async getInvoiceState(invoiceHash: string, nonce?: string): Promise<InvoiceStateRecord> {
+    const client = await this.getClient();
+    const key = this.getKey(invoiceHash);
+    const data = await client.get(key);
+    if (!data && nonce) {
+      const nonceKey = this.getKey(nonce);
+      const dataByNonce = await client.get(nonceKey);
+      if (dataByNonce) {
+        return JSON.parse(dataByNonce) as InvoiceStateRecord;
+      }
+    }
+    if (!data) {
+      return {
+        invoice_hash: invoiceHash,
+        state: 'available',
+        updated_at: Date.now(),
+      };
+    }
+    const record = JSON.parse(data) as InvoiceStateRecord;
+
+    // Check TTL for settling
+    if (record.state === 'settling' && record.reservation_expires_at) {
+      if (Date.now() > record.reservation_expires_at) {
+        const provenNotSubmitted = process.env.FASTPAY_PROVE_NOT_SUBMITTED === 'true';
+        if (provenNotSubmitted) {
+          record.state = 'available';
+          delete record.reserved_at;
+          delete record.reservation_expires_at;
+          delete record.reservation_token;
+        } else {
+          record.state = 'settlement_unknown';
+        }
+        record.updated_at = Date.now();
+        await this.saveInvoiceState(invoiceHash, record);
+      }
+    }
+    return record;
+  }
+
+  async tryReserveInvoice(invoiceHash: string, ttlMs: number, token: string): Promise<boolean> {
+    const client = await this.getClient();
+    const key = this.getKey(invoiceHash);
+    const record: InvoiceStateRecord = {
+      invoice_hash: invoiceHash,
+      state: 'settling',
+      reserved_at: Date.now(),
+      reservation_expires_at: Date.now() + ttlMs,
+      reservation_token: token,
+      updated_at: Date.now(),
+    };
+    const jsonStr = JSON.stringify(record);
+    const result = await client.set(key, jsonStr, {
+      NX: true,
+      PX: ttlMs,
+    });
+    return result !== null;
+  }
+
+  async saveInvoiceState(invoiceHash: string, record: InvoiceStateRecord): Promise<void> {
+    const client = await this.getClient();
+    const key = this.getKey(invoiceHash);
+    const jsonStr = JSON.stringify(record);
+    if (record.state === 'settling' && record.reservation_expires_at) {
+      const ttlMs = record.reservation_expires_at - Date.now();
+      if (ttlMs > 0) {
+        await client.set(key, jsonStr, { PX: ttlMs });
+        return;
+      }
+    }
+    await client.set(key, jsonStr);
+  }
+
+  async releaseReservation(invoiceHash: string, token: string): Promise<boolean> {
+    const client = await this.getClient();
+    const key = this.getKey(invoiceHash);
+    
+    // Atomic release using Lua script
+    const luaScript = `
+      local val = redis.call('get', KEYS[1])
+      if not val then
+        return 0
+      end
+      local decoded = cjson.decode(val)
+      if decoded.reservation_token == ARGV[1] then
+        redis.call('del', KEYS[1])
+        return 1
+      else
+        return 0
+      end
+    `;
+    const result = await client.eval(luaScript, {
+      keys: [key],
+      arguments: [token]
+    });
+    return result === 1 || result === 1n;
+  }
+
+  async reset(): Promise<void> {
+    const client = await this.getClient();
+    await client.flushDb();
+  }
+
+  async close(): Promise<void> {
+    if (this.client) {
+      // Avoid calling disconnect if it's a mock client without disconnect method
+      if (typeof this.client.disconnect === 'function') {
+        await this.client.disconnect();
+      } else if (typeof this.client.quit === 'function') {
+        await this.client.quit();
+      }
+      this.client = null;
+    }
+  }
+}
+
+let lifecycleStore: SettlementLifecycleStore | null = null;
+
+export function getLifecycleStore(): SettlementLifecycleStore {
+  if (!lifecycleStore) {
+    const mode = process.env.FASTPAY_LIFECYCLE_STORE || 'memory';
+    if (mode === 'redis') {
+      const url = process.env.FASTPAY_REDIS_URL;
+      if (!url) {
+        throw new Error('Configuration Error: FASTPAY_REDIS_URL is required when FASTPAY_LIFECYCLE_STORE=redis');
+      }
+      lifecycleStore = new RedisSettlementLifecycleStore(url);
+    } else if (mode === 'memory') {
+      lifecycleStore = new MemorySettlementLifecycleStore();
+    } else {
+      throw new Error(`Configuration Error: Invalid FASTPAY_LIFECYCLE_STORE value "${mode}". Expected "memory" or "redis".`);
+    }
+  }
+  return lifecycleStore;
+}
+
+export function _forceSetLifecycleStore(store: SettlementLifecycleStore | null): void {
+  lifecycleStore = store;
+}
+
+export async function getInvoiceState(invoiceHash: string, nonce?: string): Promise<InvoiceStateRecord> {
+  return getLifecycleStore().getInvoiceState(invoiceHash, nonce);
+}
+
+export async function saveInvoiceState(invoiceHash: string, record: InvoiceStateRecord): Promise<void> {
+  return getLifecycleStore().saveInvoiceState(invoiceHash, record);
+}
+
+export async function _resetLifecycleCache(): Promise<void> {
+  mockBalances.clear();
+  return getLifecycleStore().reset();
+}
+
+export async function _resetNonceStore(): Promise<void> {
+  await _resetLifecycleCache();
+}
 
 function getReservationTtlMs(): number {
   if (process.env.FASTPAY_SETTLEMENT_RESERVATION_TTL_MS) {
@@ -95,92 +445,6 @@ function getReservationTtlMs(): number {
     if (!isNaN(val)) return val;
   }
   return 30_000;
-}
-
-function readLifecycleCache(): Record<string, boolean | InvoiceStateRecord> {
-  try {
-    if (fs.existsSync(LIFECYCLE_CACHE_PATH)) {
-      return JSON.parse(fs.readFileSync(LIFECYCLE_CACHE_PATH, 'utf8'));
-    }
-  } catch {
-    // Ignore read errors
-  }
-  return {};
-}
-
-function writeLifecycleCache(data: Record<string, boolean | InvoiceStateRecord>): void {
-  try {
-    fs.writeFileSync(LIFECYCLE_CACHE_PATH, JSON.stringify(data, null, 2), 'utf8');
-  } catch {
-    // Ignore write errors
-  }
-}
-
-export function getInvoiceState(invoiceHash: string, nonce?: string): InvoiceStateRecord {
-  const cache = readLifecycleCache();
-  
-  let rawRecord = cache[invoiceHash];
-  if (rawRecord === undefined && nonce) {
-    rawRecord = cache[nonce];
-  }
-
-  if (rawRecord === undefined) {
-    return {
-      invoice_hash: invoiceHash,
-      state: 'available',
-      updated_at: Date.now(),
-    };
-  }
-
-  if (rawRecord === true) {
-    return {
-      invoice_hash: invoiceHash,
-      state: 'settled',
-      updated_at: Date.now(),
-    };
-  }
-
-  const record = rawRecord as InvoiceStateRecord;
-
-  // Check TTL for settling reservations
-  if (record.state === 'settling' && record.reservation_expires_at) {
-    if (Date.now() > record.reservation_expires_at) {
-      const provenNotSubmitted = process.env.FASTPAY_PROVE_NOT_SUBMITTED === 'true';
-      if (provenNotSubmitted) {
-        record.state = 'available';
-        delete record.reserved_at;
-        delete record.reservation_expires_at;
-      } else {
-        record.state = 'settlement_unknown';
-      }
-      record.updated_at = Date.now();
-      cache[invoiceHash] = record;
-      writeLifecycleCache(cache);
-    }
-  }
-
-  return record;
-}
-
-export function saveInvoiceState(invoiceHash: string, record: InvoiceStateRecord): void {
-  const cache = readLifecycleCache();
-  cache[invoiceHash] = record;
-  writeLifecycleCache(cache);
-}
-
-export function _resetLifecycleCache(): void {
-  mockBalances.clear();
-  try {
-    if (fs.existsSync(LIFECYCLE_CACHE_PATH)) {
-      fs.unlinkSync(LIFECYCLE_CACHE_PATH);
-    }
-  } catch {
-    // Ignore errors
-  }
-}
-
-export function _resetNonceStore(): void {
-  _resetLifecycleCache();
 }
 
 const CLOCK_SKEW_BUFFER_MS = 30_000; // 30-second tolerance
@@ -264,7 +528,7 @@ async function runSignatureGates(
     invoiceSnapshot.receiver,
     invoiceSnapshot.amount,
   );
-  const stateRecord = getInvoiceState(invoiceHash, invoiceSnapshot.nonce);
+  const stateRecord = await getInvoiceState(invoiceHash, invoiceSnapshot.nonce);
   if (stateRecord.state === 'settled') {
     return {
       status: 'replay_detected',
@@ -562,7 +826,7 @@ export async function verifyPolicy(
       signatureData.invoiceSnapshot.receiver,
       signatureData.invoiceSnapshot.amount,
     );
-    saveInvoiceState(invoiceHash, {
+    await saveInvoiceState(invoiceHash, {
       invoice_hash: invoiceHash,
       state: 'settled',
       reserved_at: Date.now(),
@@ -695,27 +959,35 @@ function executeThruTransfer(
         return;
       }
       
-      // Update mock balances
-      if (!mockBalances.has(src)) {
-        mockBalances.set(src, 1000);
+      const proceed = () => {
+        // Update mock balances
+        if (!mockBalances.has(src)) {
+          mockBalances.set(src, 1000);
+        }
+        if (!mockBalances.has(dst)) {
+          mockBalances.set(dst, 100);
+        }
+        
+        const srcBal = mockBalances.get(src)!;
+        const dstBal = mockBalances.get(dst)!;
+
+        const fee = process.env.FASTPAY_TEST_ADD_PAYER_FEE === 'true' ? 2 : 0;
+        mockBalances.set(src, srcBal - value - fee);
+
+        const receiverDelta = process.env.FASTPAY_TEST_SIMULATE_INCORRECT_RECEIVER_DELTA === 'true' ? value - 1 : value;
+        mockBalances.set(dst, dstBal + receiverDelta);
+
+        // Set after phase flag
+        mockBalances.set(dst + '_after_phase', 1);
+
+        resolve({ signature: 'ts_MockSignature' + '0'.repeat(80), success: true });
+      };
+
+      if (process.env.FASTPAY_TEST_SIMULATE_TRANSFER_DELAY === 'true' || src.includes('delay') || dst.includes('delay')) {
+        setTimeout(proceed, 50);
+      } else {
+        proceed();
       }
-      if (!mockBalances.has(dst)) {
-        mockBalances.set(dst, 100);
-      }
-      
-      const srcBal = mockBalances.get(src)!;
-      const dstBal = mockBalances.get(dst)!;
-
-      const fee = process.env.FASTPAY_TEST_ADD_PAYER_FEE === 'true' ? 2 : 0;
-      mockBalances.set(src, srcBal - value - fee);
-
-      const receiverDelta = process.env.FASTPAY_TEST_SIMULATE_INCORRECT_RECEIVER_DELTA === 'true' ? value - 1 : value;
-      mockBalances.set(dst, dstBal + receiverDelta);
-
-      // Set after phase flag
-      mockBalances.set(dst + '_after_phase', 1);
-
-      resolve({ signature: 'ts_MockSignature' + '0'.repeat(80), success: true });
       return;
     }
     execFile(
@@ -819,37 +1091,32 @@ export async function verifyAndSettlePayment(
   signatureData?: SignatureData,
 ): Promise<SettlementReceipt | VerificationResult> {
   const invoiceHash = createInvoiceHash(nonce, receiver, amount);
-  const stateRecord = getInvoiceState(invoiceHash, nonce);
+  const reservationToken = crypto.randomUUID();
 
-  // 1. Double settlement and state check
-  if (stateRecord.state === 'settled') {
-    return {
-      status: 'replay_detected',
-      message: 'This invoice has already been settled.',
-    };
+  // 1. Double settlement and atomic state check/reservation
+  const ttlMs = getReservationTtlMs();
+  const reserved = await getLifecycleStore().tryReserveInvoice(invoiceHash, ttlMs, reservationToken);
+  if (!reserved) {
+    const stateRecord = await getInvoiceState(invoiceHash, nonce);
+    if (stateRecord.state === 'settled') {
+      return {
+        status: 'replay_detected',
+        message: 'This invoice has already been settled.',
+      };
+    }
+    if (stateRecord.state === 'settling') {
+      return {
+        status: 'replay_detected',
+        message: 'This invoice is currently settling.',
+      };
+    }
+    if (stateRecord.state === 'settlement_unknown') {
+      return {
+        status: 'settlement_unknown',
+        message: 'This invoice settlement status is unknown.',
+      };
+    }
   }
-  if (stateRecord.state === 'settling') {
-    return {
-      status: 'replay_detected',
-      message: 'This invoice is currently settling.',
-    };
-  }
-  if (stateRecord.state === 'settlement_unknown') {
-    return {
-      status: 'settlement_unknown',
-      message: 'This invoice settlement status is unknown.',
-    };
-  }
-
-  // Lock the invoice to 'settling' right now.
-  const newRecord: InvoiceStateRecord = {
-    invoice_hash: invoiceHash,
-    state: 'settling',
-    reserved_at: Date.now(),
-    reservation_expires_at: Date.now() + getReservationTtlMs(),
-    updated_at: Date.now(),
-  };
-  saveInvoiceState(invoiceHash, newRecord);
 
   // 2. Policy/Signature checking (non-mutating)
   let verifyResult: VerificationResult;
@@ -864,12 +1131,7 @@ export async function verifyAndSettlePayment(
       signatureData,
     );
   } catch (err: unknown) {
-    const availRecord: InvoiceStateRecord = {
-      invoice_hash: invoiceHash,
-      state: 'available',
-      updated_at: Date.now(),
-    };
-    saveInvoiceState(invoiceHash, availRecord);
+    await getLifecycleStore().releaseReservation(invoiceHash, reservationToken);
     throw err;
   }
 
@@ -877,12 +1139,7 @@ export async function verifyAndSettlePayment(
     verifyResult.status !== 'verified_by_thru_program' &&
     verifyResult.status !== 'development_unsigned_receipt_accepted'
   ) {
-    const availRecord: InvoiceStateRecord = {
-      invoice_hash: invoiceHash,
-      state: 'available',
-      updated_at: Date.now(),
-    };
-    saveInvoiceState(invoiceHash, availRecord);
+    await getLifecycleStore().releaseReservation(invoiceHash, reservationToken);
     return verifyResult;
   }
 
@@ -891,12 +1148,7 @@ export async function verifyAndSettlePayment(
   try {
     payerBefore = await getAccountBalance(payer);
   } catch (err: unknown) {
-    const availRecord: InvoiceStateRecord = {
-      invoice_hash: invoiceHash,
-      state: 'available',
-      updated_at: Date.now(),
-    };
-    saveInvoiceState(invoiceHash, availRecord);
+    await getLifecycleStore().releaseReservation(invoiceHash, reservationToken);
     return {
       status: 'thru_runtime_unavailable',
       message: `Failed to query payer balance before settlement: ${err instanceof Error ? err.message : String(err)}`,
@@ -908,12 +1160,7 @@ export async function verifyAndSettlePayment(
   try {
     receiverBefore = await getAccountBalance(receiver);
   } catch (err: unknown) {
-    const availRecord: InvoiceStateRecord = {
-      invoice_hash: invoiceHash,
-      state: 'available',
-      updated_at: Date.now(),
-    };
-    saveInvoiceState(invoiceHash, availRecord);
+    await getLifecycleStore().releaseReservation(invoiceHash, reservationToken);
     return {
       status: 'thru_runtime_unavailable',
       message: `Failed to query receiver balance before settlement: ${err instanceof Error ? err.message : String(err)}`,
@@ -930,19 +1177,14 @@ export async function verifyAndSettlePayment(
         state: 'settlement_unknown',
         updated_at: Date.now(),
       };
-      saveInvoiceState(invoiceHash, unknownRecord);
+      await saveInvoiceState(invoiceHash, unknownRecord);
       return {
         status: 'settlement_unknown',
         message: `Settlement status unknown: ${transferRes.error}`,
       };
     } else {
       // Release reservation back to available
-      const availRecord: InvoiceStateRecord = {
-        invoice_hash: invoiceHash,
-        state: 'available',
-        updated_at: Date.now(),
-      };
-      saveInvoiceState(invoiceHash, availRecord);
+      await getLifecycleStore().releaseReservation(invoiceHash, reservationToken);
       return {
         status: 'thru_runtime_unavailable',
         message: `On-chain transfer failed: ${transferRes.error}`,
@@ -960,7 +1202,7 @@ export async function verifyAndSettlePayment(
       state: 'settlement_unknown',
       updated_at: Date.now(),
     };
-    saveInvoiceState(invoiceHash, unknownRecord);
+    await saveInvoiceState(invoiceHash, unknownRecord);
     return {
       status: 'settlement_unknown',
       message: `Failed to confirm payer balance after settlement: ${err instanceof Error ? err.message : String(err)}`,
@@ -977,7 +1219,7 @@ export async function verifyAndSettlePayment(
       state: 'settlement_unknown',
       updated_at: Date.now(),
     };
-    saveInvoiceState(invoiceHash, unknownRecord);
+    await saveInvoiceState(invoiceHash, unknownRecord);
     return {
       status: 'settlement_unknown',
       message: `Failed to confirm receiver balance after settlement: ${err instanceof Error ? err.message : String(err)}`,
@@ -992,7 +1234,7 @@ export async function verifyAndSettlePayment(
       state: 'settlement_unknown',
       updated_at: Date.now(),
     };
-    saveInvoiceState(invoiceHash, unknownRecord);
+    await saveInvoiceState(invoiceHash, unknownRecord);
     return {
       status: 'thru_runtime_unavailable',
       message: `Balance verification failed: receiver balance increased by ${receiverDelta}, expected exactly ${amount}.`,
@@ -1006,7 +1248,7 @@ export async function verifyAndSettlePayment(
       state: 'settlement_unknown',
       updated_at: Date.now(),
     };
-    saveInvoiceState(invoiceHash, unknownRecord);
+    await saveInvoiceState(invoiceHash, unknownRecord);
     return {
       status: 'thru_runtime_unavailable',
       message: `Balance verification failed: payer balance decreased by ${payerDelta}, expected at least ${amount}.`,
@@ -1014,15 +1256,7 @@ export async function verifyAndSettlePayment(
   }
 
   // STEP 8: Generate SettlementReceipt and transition to settled
-  const settledRecord: InvoiceStateRecord = {
-    invoice_hash: invoiceHash,
-    state: 'settled',
-    settlement_tx: transferRes.signature,
-    updated_at: Date.now(),
-  };
-  saveInvoiceState(invoiceHash, settledRecord);
-
-  return createSettlementReceipt(
+  const receipt = createSettlementReceipt(
     invoiceHash,
     transferRes.signature,
     payer,
@@ -1033,4 +1267,14 @@ export async function verifyAndSettlePayment(
     receiverBefore,
     receiverAfter,
   );
+  const settledRecord: InvoiceStateRecord = {
+    invoice_hash: invoiceHash,
+    state: 'settled',
+    settlement_tx: transferRes.signature,
+    receipt,
+    updated_at: Date.now(),
+  };
+  await saveInvoiceState(invoiceHash, settledRecord);
+
+  return receipt;
 }

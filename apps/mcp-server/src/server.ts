@@ -371,7 +371,7 @@ export class McpServer {
     const invoiceHash = createInvoiceHash(nonce, receiver, amount);
 
     // 2. Retrieve and validate invoice state
-    const stateRecord = getInvoiceState(invoiceHash, nonce);
+    const stateRecord = await getInvoiceState(invoiceHash, nonce);
     if (stateRecord.state === 'settled') {
       return errorResult(id, 'already_settled', 'This invoice has already been settled.');
     }
@@ -497,7 +497,7 @@ export class McpServer {
       } else {
         // Map final VerificationResult
         if (settleFinalRes.status === 'replay_detected') {
-          const checkState = getInvoiceState(invoiceHash, nonce);
+          const checkState = await getInvoiceState(invoiceHash, nonce);
           if (checkState.state === 'settled') {
             return errorResult(id, 'already_settled', settleFinalRes.message);
           } else {

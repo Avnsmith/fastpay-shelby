@@ -202,7 +202,7 @@ export function createServer(): http.Server {
           const invoiceHash = createInvoiceHash(receipt.nonce, receiver, amount);
 
           // 2. Retrieve and validate invoice state
-          const stateRecord = getInvoiceState(invoiceHash, receipt.nonce);
+          const stateRecord = await getInvoiceState(invoiceHash, receipt.nonce);
           if (stateRecord.state === 'settled') {
             sendJson(res, 409, { error: 'already_settled', message: 'This invoice has already been settled.' });
             return;
@@ -328,7 +328,7 @@ export function createServer(): http.Server {
           } else {
             // Map final VerificationResult
             if (settleFinalRes.status === 'replay_detected') {
-              const checkState = getInvoiceState(invoiceHash, receipt.nonce);
+              const checkState = await getInvoiceState(invoiceHash, receipt.nonce);
               if (checkState.state === 'settled') {
                 sendJson(res, 409, { error: 'already_settled', message: settleFinalRes.message });
               } else {
