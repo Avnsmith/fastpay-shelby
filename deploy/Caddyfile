@@ -1,0 +1,34 @@
+{$FASTPAY_API_DOMAIN} {
+    # HTTPS security headers (HSTS active only in production domain mode)
+    header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+    header X-Content-Type-Options "nosniff"
+    header Referrer-Policy "strict-origin-when-cross-origin"
+    header X-Frame-Options "DENY"
+    header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+
+    # Limit maximum request body size
+    request_body {
+        max_size 2MB
+    }
+
+    # Proxy to fastpay-runtime on internal network port
+    reverse_proxy fastpay-runtime:8080 {
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 30s
+            read_timeout 35s
+        }
+    }
+
+    # Logging config to prevent leakage of payment proofs or private details
+    log {
+        output file /data/access.log
+        format filter {
+            wrap json
+            fields {
+                request>headers>X-FastPay-Proof delete
+                request>headers>Authorization delete
+            }
+        }
+    }
+}

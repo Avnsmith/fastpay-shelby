@@ -1,0 +1,14 @@
+.git
+node_modules
+**/node_modules
+**/dist
+.env
+.env.*
+!.env.example
+deploy/env/*.env
+*.log
+coverage
+.DS_Store
+secrets
+credentials
+.thru

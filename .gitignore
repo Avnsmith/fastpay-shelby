@@ -30,3 +30,7 @@ secrets/
 ThruSkill/
 *.log
 .system_generated/
+
+# Deployment environment files
+deploy/env/runtime.env
+deploy/env/*.local

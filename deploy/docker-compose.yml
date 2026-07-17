@@ -1,0 +1,82 @@
+version: '3.8'
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    networks:
+      - fastpay-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  fastpay-runtime:
+    build:
+      context: ../
+      dockerfile: deploy/Dockerfile.runtime
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    env_file:
+      - ./env/runtime.env
+    environment:
+      - FASTPAY_LIFECYCLE_STORE=redis
+      - FASTPAY_REDIS_URL=redis://redis:6379
+      - FASTPAY_ALLOW_UNSIGNED_DEV_RECEIPTS=false
+      - FASTPAY_PROXY_PORT=8080
+    networks:
+      - fastpay-network
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r => r.status === 200 ? process.exit(0) : process.exit(1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  fastpay-mcp:
+    build:
+      context: ../
+      dockerfile: deploy/Dockerfile.mcp
+    profiles:
+      - mcp
+    depends_on:
+      - fastpay-runtime
+    env_file:
+      - ./env/runtime.env
+    environment:
+      - FASTPAY_LIFECYCLE_STORE=redis
+      - FASTPAY_REDIS_URL=redis://redis:6379
+    networks:
+      - fastpay-network
+    stdin_open: true
+    tty: true
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      fastpay-runtime:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - fastpay-network
+
+networks:
+  fastpay-network:
+    driver: bridge
+
+volumes:
+  redis-data:
+  caddy-data:
+  caddy-config:
