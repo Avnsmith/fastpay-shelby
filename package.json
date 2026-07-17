@@ -20,6 +20,7 @@
     "demo:e2e": "npm run build && npm run demo --workspace=@fastpay/example-paid-research-tool"
   },
   "devDependencies": {
+    "@types/node": "^20.19.43",
     "@typescript-eslint/eslint-plugin": "^6.21.0",
     "@typescript-eslint/parser": "^6.21.0",
     "eslint": "^8.56.0",
